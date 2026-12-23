@@ -38,6 +38,7 @@ Measured on AMD EPYC 7763 64-Core Processor and INTEL(R) XEON(R) PLATINUM 8573C.
 Every program wrote a unified diff to a file in memory. The numbers are the fastest of 11 runs on
 GitHub's hosted runners, which are shared machines; the best time and any within 3% of it are bold.
 "Memory" is what a program allocates. bdiff maps large files instead of copying them.
+The tree case uses all four cores of the runner, and everything else runs on one.
 
 [Blood's own bdiff](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bdiff) is a separate
 program from the Blood repository.

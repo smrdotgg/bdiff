@@ -17,9 +17,10 @@ pub enum Method {
 @derive(Copy, Eq, Show)
 pub struct Match { pub x: u32, pub y: u32, pub len: u32 }
 
-/// A rectangle of the edit graph, or a match waiting for its turn when `matched` is set.
+/// A rectangle of the edit graph, or a match waiting for its turn when `matched` is set. An `inner` one lies
+/// between lines that were kept, so many of its lines may have their equals only outside of it.
 @derive(Copy)
-priv struct Task { x0: u64, x1: u64, y0: u64, y1: u64, matched: bool }
+priv struct Task { x0: u64, x1: u64, y0: u64, y1: u64, matched: bool = false, inner: bool = false }
 
 /// Where to split a rectangle. `exact` says a shortest path runs through it.
 @derive(Copy)
@@ -125,7 +126,7 @@ pub fn Graph.solve(mut g: Graph, xs: [u32], ys: [u32], ids: u64, method: Method)
     widen(mut g.in_old, ids, 0)
     widen(mut g.in_new, ids, 0)
     widen(mut g.next_old, xs.len, 0)
-    g.tasks.push(Task { x0: 0, x1: xs.len, y0: 0, y1: ys.len, matched: false })
+    g.tasks.push(Task { x0: 0, x1: xs.len, y0: 0, y1: ys.len })
     while (try g.tasks.pop()).ok() is .Some(t) {
         if t.matched {
             add_match(mut g, t.x0, t.y0, t.x1 - t.x0)
@@ -149,8 +150,8 @@ priv fn add_match(mut g: Graph, x: u64, y: u64, len: u64) {
     g.matches.push(Match { x: x.to_u32(), y: y.to_u32(), len: len.to_u32() })
 }
 
-priv fn Graph.later(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64) {
-    if x0 < x1 && y0 < y1 { g.tasks.push(Task { x0, x1, y0, y1, matched: false }) }
+priv fn Graph.later(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64, inner: bool) {
+    if x0 < x1 && y0 < y1 { g.tasks.push(Task { x0, x1, y0, y1, inner }) }
 }
 
 priv fn Graph.later_match(mut g: Graph, x: u64, y: u64, len: u64) {
@@ -180,6 +181,7 @@ priv fn Graph.step(mut g: Graph, xs: [u32], ys: [u32], t: Task, method: Method) 
         return
     }
     let words = (n + WORD - 1) / WORD * m
+    if t.inner && words >= 4 * (n + m) && solve_shared(mut g, xs, ys, x0, x1, y0, y1) { return }
     let small = words <= TABLE_WORDS
     let limit = if small { 16 + words.isqrt() / 2 } else if method is .Minimal { std.u64.MAX } else { DEPTH_LIMIT }
     let cut = g.find_cut(xs, ys, x0, x1, y0, y1, limit)
@@ -200,8 +202,8 @@ priv fn Graph.step(mut g: Graph, xs: [u32], ys: [u32], t: Task, method: Method) 
         g.cross(xs, ys, x0, x1, y0, y1)
         return
     }
-    g.later(cut.x, x1, cut.y, y1)
-    g.later(x0, cut.x, y0, cut.y)
+    g.later(cut.x, x1, cut.y, y1, false)
+    g.later(x0, cut.x, y0, cut.y, false)
 }
 
 /// Myers' search from both ends at once. Where the two meet lies on a shortest path. After
@@ -418,6 +420,49 @@ priv fn solve_bits(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64
     g.walk_bits(x0, x1, y0, y1, width)
 }
 
+/// Solves a rectangle by the lines that have an equal on the other side of it, if they are at most half of
+/// all and fit in a table. The others cannot match, so the answer is exact.
+priv fn solve_shared(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64) -> bool {
+    for x in x0..x1 { g.in_old[xs[x].to_u64()] = 1 }
+    // Where the lines are, and their ids.
+    let (at_new, new): (Vec<u32>, Vec<u32>) = ([], [])
+    for y in y0..y1 {
+        let id = ys[y]
+        if g.in_old[id.to_u64()] == 0 { continue }
+        g.in_new[id.to_u64()] = 1
+        at_new.push(y.to_u32())
+        new.push(id)
+    }
+    let (at_old, old): (Vec<u32>, Vec<u32>) = ([], [])
+    for x in x0..x1 {
+        let id = xs[x]
+        g.in_old[id.to_u64()] = 0
+        if g.in_new[id.to_u64()] == 0 { continue }
+        at_old.push(x.to_u32())
+        old.push(id)
+    }
+    for id in new { g.in_new[id.to_u64()] = 0 }
+    let (n, m) = (old.len(), new.len())
+    if n == 0 { return true }
+    if (n + m) * 2 > x1 - x0 + y1 - y0 || (n + WORD - 1) / WORD * m > TABLE_WORDS { return false }
+    let resume = g.tasks.len()
+    if n <= WORD { g.solve_word(old, new, 0, n, 0, m) } else { solve_bits(mut g, old, new, 0, n, 0, m) }
+    // The last match comes first among the new tasks, and so do its last lines here.
+    let found = std.slice.to_vec(g.tasks.view_of()[resume..])
+    g.tasks.truncate(resume)
+    for t in found {
+        let (x, y) = (t.x1, t.y1)
+        while x > t.x0 {
+            let len: u64 = 1
+            while len < x - t.x0 && at_old[x - len - 1] + 1 == at_old[x - len] && at_new[y - len - 1] + 1 == at_new[y - len] { len += 1 }
+            x -= len
+            y -= len
+            g.later_match(at_old[x].to_u64(), at_new[y].to_u64(), len)
+        }
+    }
+    true
+}
+
 /// Crosses a large rectangle in overlapping exact tables. Each one keeps the first half of its
 /// path, where the lines beyond its far corner can no longer matter much.
 priv fn Graph.cross(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64) {
@@ -553,17 +598,23 @@ priv fn Graph.split_at_pairs(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64, l
     // Patience sorting: pile `i` ends with the pair that closes the best list of length `i + 1`.
     g.piles.clear()
     g.links.clear()
+    let last: u64 = 0
     for i in 0..g.pairs.len() {
         let y = g.pairs[i].y
         let lo: u64 = 0
         let hi = g.piles.len()
-        if hi > 0 && g.pairs[g.piles[hi - 1].to_u64()].y < y { lo = hi }
+        // Most pairs go on the pile after that of the one before, because lines move in blocks.
+        if i > 0 && g.pairs[i - 1].y < y && (last + 1 == hi || y <= g.pairs[g.piles[last + 1].to_u64()].y) {
+            lo = last + 1
+            hi = lo
+        }
         while lo < hi {
             let mid = (lo + hi) / 2
             if g.pairs[g.piles[mid].to_u64()].y < y { lo = mid + 1 } else { hi = mid }
         }
         g.links.push(if lo > 0 { g.piles[lo - 1] } else { MANY })
         if lo == g.piles.len() { g.piles.push(i.to_u32()) } else { g.piles[lo] = i.to_u32() }
+        last = lo
     }
     if g.piles.len() < least { return false }
     let at = g.piles[g.piles.len() - 1]
@@ -571,13 +622,13 @@ priv fn Graph.split_at_pairs(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64, l
     while at != MANY {
         let p = g.pairs[at.to_u64()]
         let (x, y) = (p.x.to_u64(), p.y.to_u64())
-        g.later(x + 1, right_x, y + 1, right_y)
+        g.later(x + 1, right_x, y + 1, right_y, true)
         g.later_match(x, y, 1)
         right_x = x
         right_y = y
         at = g.links[at.to_u64()]
     }
-    g.later(x0, right_x, y0, right_y)
+    g.later(x0, right_x, y0, right_y, true)
     true
 }
 
@@ -618,8 +669,8 @@ priv fn Graph.split_at_rare(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64
     for x in x0..x1 { g.in_new[xs[x].to_u64()] = 0 }
     g.forget_old(xs, x0, x1)
     if best_len == 0 { return false }
-    g.later(best_x + best_len, x1, best_y + best_len, y1)
+    g.later(best_x + best_len, x1, best_y + best_len, y1, true)
     g.later_match(best_x, best_y, best_len)
-    g.later(x0, best_x, y0, best_y)
+    g.later(x0, best_x, y0, best_y, true)
     true
 }

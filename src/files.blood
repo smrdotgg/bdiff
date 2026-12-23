@@ -81,10 +81,6 @@ pub fn Content.make_ready(c: Content) {
     if std.os.target() is .MacOs && n >= MAP_FROM && n <= READY_LIMIT { let _ = try c.map.advise(.WillNeed) }
 }
 
-/// Whether one task, too, reads long equal parts of files piece by piece instead of from a map, because copying
-/// them takes less time than having their pages mapped.
-pub fn reads_pieces() -> bool { std.os.target() is .Linux && std.os.host_cpu() is .X86_64 }
-
 /// The open files behind two texts, for reading them by offset.
 @derive(Copy)
 pub struct Files { pub a: i32, pub b: i32 }

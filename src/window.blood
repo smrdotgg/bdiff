@@ -43,7 +43,7 @@ pub const RESERVE_LIMIT: u64 = 4_194_304
 pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Place, a_to: u64, b_to: u64, more: bool, method: Method, force: bool) -> bool needs { std.tasks.Tasks } {
     let whole = a_to == t.a_end && b_to == t.b_end
     // Windows only grow, so one that the table keeps for more never follows a large one.
-    if std.tasks.Tasks.width() > 1 && a_to - from.x + b_to - from.y >= (if w.alone { BULK_FROM } else { 8 * BULK_FROM }) {
+    if a_to - from.x + b_to - from.y >= (if w.alone { BULK_FROM } else { 8 * BULK_FROM }) && std.tasks.Tasks.width() > 1 {
         w.table.fill(t.a, from.x, a_to, t.b, from.y, b_to, STRETCH)
     } else {
         if !more { w.table.clear() }

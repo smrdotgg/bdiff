@@ -4,6 +4,10 @@ namespace bdiff
 priv const BATCH_FILES: u64 = 8192
 /// Neighbours that one task compares in a row.
 priv const RUN_FILES: u64 = 32
+/// The most files that one task compares, and the most directories that it lists, without asking others for help.
+/// Starting those takes longer.
+priv const FEW_FILES: u64 = 64
+priv const FEW_DIRS: u64 = 4
 /// Directories listed at the same time, and how far ahead to look for them.
 priv const BATCH_DIRS: u64 = 64
 priv const LOOK_AHEAD: u64 = 1024
@@ -65,6 +69,13 @@ priv fn list_ahead(o: Options, mut nodes: Vec<Node>, like: Out) needs { std.sys.
         i -= 1
         if nodes[i].is_dir() { dirs.push(i) }
     }
+    if dirs.len() <= FEW_DIRS {
+        for i in dirs {
+            let listed = list_node(o, nodes[i], like)
+            nodes[i] = move listed
+        }
+        return
+    }
     let listed = std.tasks.par_map_dynamic(dirs, 1, { i => list_node(o, nodes[i], like) })
     for k in 0..dirs.len() { nodes[dirs[k]] = std.mem.replace(mut listed[k], Node.Inside { nodes: [] }) }
 }
@@ -73,11 +84,13 @@ priv fn list_ahead(o: Options, mut nodes: Vec<Node>, like: Out) needs { std.sys.
 priv fn write_batch(o: Options, batch: Vec<Node>, mut out: Out) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
 {
-    let most = if std.os.target() is .MacOs { MACOS_TASKS } else { std.u64.MAX }
-    let tasks = std.num.min(std.num.min(std.tasks.Tasks.width(), most), batch.len() / RUN_FILES + 1)
     let like = Out.holding(out)
     let turns = Turns.open(batch.len(), mut out, false)
-    std.tasks.parallel_for(tasks, { _ => visit_files(o, batch, turns, like) })
+    if batch.len() <= FEW_FILES { visit_files(o, batch, turns, like) } else {
+        let most = if std.os.target() is .MacOs { MACOS_TASKS } else { std.u64.MAX }
+        let tasks = std.num.min(std.num.min(std.tasks.Tasks.width(), most), batch.len() / RUN_FILES + 1)
+        std.tasks.parallel_for(tasks, { _ => visit_files(o, batch, turns, like) })
+    }
     turns.close(mut out)?
 }
 

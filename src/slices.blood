@@ -106,8 +106,7 @@ pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, s
     let runs = j.script.old.len() + j.script.new.len()
     let changed = changed_bytes(j.script.old) + changed_bytes(j.script.new)
     let size = changed + changed / 32 + runs * CHANGE_BYTES * 4
-    let tasks = std.tasks.Tasks.width()
-    if out.held || tasks == 1 || runs < SLICE_BYTES / CHANGE_BYTES && changed < 2 * SLICE_BYTES {
+    if out.held || (runs < SLICE_BYTES / CHANGE_BYTES && changed < 2 * SLICE_BYTES) || std.tasks.Tasks.width() == 1 {
         write_slice(j, shape, all, size, mut out)?
         return
     }
@@ -121,7 +120,7 @@ pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, s
     while done < slices.len() {
         let wave = slices[done..std.num.min(done + WAVE, slices.len())]
         let turns = Turns.open(wave.len, mut out, true)
-        std.tasks.parallel_for(std.num.min(tasks, wave.len), { i => write_shares(j, shape, wave, turns, like, i < LASTING_TASKS) })
+        std.tasks.parallel_for(std.num.min(std.tasks.Tasks.width(), wave.len), { i => write_shares(j, shape, wave, turns, like, i < LASTING_TASKS) })
         let _ = turns.close(mut out)?
         done += wave.len
     }

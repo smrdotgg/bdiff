@@ -1,0 +1,65 @@
+namespace bdiff
+
+/// Lines of a few kinds, some of them alike at the start, long, empty or full of zeros.
+priv fn some_line(kind: u64) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.new()
+    match kind % 8 {
+        0 => {},
+        1 => line.push_str("$kind"),
+        2 => line.push_str("1234567"),
+        3 => line.push_str("12345678"),
+        4 => line.push_str("12345678 $kind"),
+        5 => for _ in 0..kind { line.push_byte(0) },
+        6 => for _ in 0..kind * 9 { line.push_byte('x') },
+        _ => line.push_str("the same start and then $kind"),
+    }
+    line.push_byte('\n')
+    line
+}
+
+test "a search gives the same whether it lists lines or not" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    // Which ends there were: found, an anchor, too far, and too many lines to list.
+    let seen: [u64; 4] = [0; 4]
+    let trail = Trail.new()
+    for round in 0..600u64 {
+        let kinds = [2u64, 9, 40, 400][round % 4]
+        let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for _ in 0..r.below([20u64, 60, 700][round % 3]) + 1 {
+            let line = some_line(r.below(kinds))
+            let what = r.below([3u64, 12, 90][round / 4 % 3])
+            if what != 1 { a.push_bytes(line.view_of()) }
+            if what != 2 { b.push_bytes(line.view_of()) }
+            if what == 0 { b.push_bytes(some_line(r.below(kinds)).view_of()) }
+        }
+        if round % 50 == 49 {
+            // Both go on alike, for longer than the lines are listed, and then end in different ways.
+            for _ in 0..9000 {
+                a.push_byte('\n')
+                b.push_byte('\n')
+            }
+            a.push_str("one\n")
+            b.push_str("two\n")
+        }
+        if r.below(3) == 0 { a.push_str("12345") }
+        if r.below(3) == 0 { b.push_str("12345") }
+        let t = Texts { a: a.view_of(), b: b.view_of(), a_end: a.len(), b_end: b.len(), knots: Knots.none() }
+        let head = t.match_from(0, 0)
+        let (one, other) = (Script.new(), Script.new())
+        let from = Place { x: head.bytes, y: head.bytes, unchanged: head.lines }
+        if from.x == t.a_end && from.y == t.b_end { continue }
+        let (here, there) = (from, from)
+        let budget = [64u64, 700, 8192][r.below(3)]
+        let found = search_unlisted(t, mut trail, mut one, mut here, budget, round % 5 != 0)
+        let listed = search_listed(t, mut trail, mut other, mut there, budget, round % 5 != 0)
+        let .Some(f) = listed else {
+            seen[3] += 1
+            assert other.is_empty() && there == from
+            continue
+        }
+        seen[match f { .End => 0, .Anchor => 1, .TooFar => 2 }] += 1
+        assert f == found && here == there
+        assert one.old == other.old && one.new == other.new
+    }
+    for n in seen { assert n > 0 }
+}

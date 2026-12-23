@@ -12,10 +12,69 @@ pub enum Found { End, Anchor, TooFar }
 @derive(Copy)
 priv struct Reach { x: u64, y: u64, rank: u64 }
 
-/// Rows of the greedy search, reused between searches. Row `d` starts at `d * (d + 1) / 2`.
-pub struct Trail { priv rows: Vec<Reach> }
+/// Rows of the greedy search, reused between searches. Row `d` starts at `d * (d + 1) / 2`. `ranks` holds
+/// only the ranks of `rows`, for a search that has the lines listed.
+pub struct Trail {
+    priv rows: Vec<Reach>
+    priv ranks: Vec<u32>
+    priv old: Listing
+    priv new: Listing
+}
 
-pub fn Trail.new() -> Trail { Trail { rows: [] } }
+pub fn Trail.new() -> Trail { Trail { rows: [], ranks: [], old: Listing.new(), new: Listing.new() } }
+
+/// The most lines of a listing.
+priv const LISTED_MOST: u64 = 8192
+/// The first lines of a text from some place on. Entry `i` has the start of line `i`, and its first 8 bytes
+/// with zeros behind a newline. Once the end is reached, it has an entry of its own, without any bytes.
+priv struct Listing {
+    starts: Vec<u64>
+    heads: Vec<u64>
+    /// All lines up to the end, as soon as that is known.
+    count: u64
+}
+
+priv fn Listing.new() -> Listing { Listing { starts: [], heads: [], count: 0 } }
+
+/// Starts over with the line at `from`.
+priv fn Listing.start(mut l: Listing, d: [u8], from: u64, end: u64) {
+    l.starts.clear()
+    l.heads.clear()
+    l.count = std.u64.MAX
+    l.list_line(d, from, end)
+}
+
+priv fn Listing.list_line(mut l: Listing, d: [u8], at: u64, end: u64) {
+    if at == end { l.count = l.starts.len() }
+    l.starts.push(at)
+    l.heads.push(if at == end { 0 } else { head_of(d, at) })
+}
+
+/// Lists lines until there is an entry for line `i`, if the text has that many and there is room. The more
+/// lines a search needs, the more follow at once, because most searches need only a few.
+@inline(never)
+priv fn Listing.list_to(mut l: Listing, d: [u8], i: u64, end: u64) {
+    let least = std.num.min(i + i / 2, LISTED_MOST)
+    let at = l.starts[l.starts.len() - 1]
+    while l.starts.len() <= least && l.count == std.u64.MAX {
+        at = next_line(d, at, end)
+        l.list_line(d, at, end)
+    }
+}
+
+/// The first 8 bytes from `at` on, with zeros behind a newline or the end of the text.
+@inline
+@overflow(wrap)
+priv fn head_of(d: [u8], at: u64) -> u64 {
+    let v = 0u64
+    if at + 8 <= d.len { v = std.bytes.load_u64_le(d, at) } else {
+        for i in at..d.len { v |= d[i].to_u64() << (8 * (i - at)) }
+    }
+    // The lowest top bit in `newline` belongs to the first newline.
+    let z = v ^ 0x0a0a_0a0a_0a0a_0a0a
+    let newline = (z - 0x0101_0101_0101_0101) & ~z & 0x8080_8080_8080_8080
+    v & (newline ^ (newline - 1))
+}
 
 /// Whether the edit into `(row, i)` deletes an old line rather than inserting a new one.
 @inline(always)
@@ -50,10 +109,148 @@ pub fn repeats(d: [u8], from: u64, end: u64) -> bool {
     false
 }
 
-/// Greedy search straight over the bytes, one row per edit. It stores no per-line data, so files
-/// that differ in few places cost one pass. The lines at `from` differ. Records what it settles in
+/// Greedy search straight over the bytes, one row per edit. It stores data only of the lines around changes,
+/// so files that differ in few places cost one pass. The lines at `from` differ. Records what it settles in
 /// `script` and moves `from`. Gives up after `budget` steps, leaving both untouched.
 pub fn search_direct(t: Texts, mut trail: Trail, mut script: Script, mut from: Place, budget: u64, anchors: bool) -> Found {
+    search_listed(t, mut trail, mut script, mut from, budget, anchors) ?? search_unlisted(t, mut trail, mut script, mut from, budget, anchors)
+}
+
+/// `search_direct` with the lines listed that it looks at again and again. It gives up without a result if
+/// those are too many.
+priv fn search_listed(t: Texts, mut trail: Trail, mut script: Script, mut from: Place, budget: u64, anchors: bool) -> Option<Found> {
+    trail.old.start(t.a, from.x, t.a_end)
+    trail.new.start(t.b, from.y, t.b_end)
+    // Every row takes two steps at least, so this has room for the zeros too.
+    if trail.ranks.len() < 2 * budget + 4 { trail.ranks = Vec.filled(2 * budget + 4, 0) }
+    trail.ranks[row_start(0)] = 1
+    let row: u64 = 0
+    let steps: u64 = 0
+    let compared: u64 = 0
+    let compare_limit = 2 * (t.a_end - from.x) + 64 * budget
+    loop {
+        row += 1
+        steps += row + 1
+        if steps > budget || compared > compare_limit { return .Some(.TooFar) }
+        let best = Best { bytes: 0, at: 0, x: 0, y: 0, rank: 0 }
+        let ended = false
+        let i: u64 = 0
+        while !ended {
+            i = trail.next_equal(row, i)
+            if i > row { break }
+            let rank = trail.ranks[row_start(row) + i].to_u64()
+            let (p, q) = (rank - 1, new_lines(rank, row, i))
+            if p >= trail.old.starts.len() || q >= trail.new.starts.len() {
+                // The ranks up to here are right, but one of the lines is not listed yet.
+                if !trail.list_to(t, p, q) { return .None }
+                continue
+            }
+            let (x, y) = (trail.old.starts[p], trail.new.starts[q])
+            let m = t.match_from(x, y)
+            x += m.bytes
+            y += m.bytes
+            compared += m.bytes
+            ended = x == t.a_end && y == t.b_end
+            if ended || anchors && m.lines >= ANCHOR_LINES && m.bytes > best.bytes && !repeats(t.a, x - m.bytes, x) {
+                best = Best { bytes: m.bytes, at: i, x, y, rank: rank + m.lines }
+            }
+            // The next row starts from here, unless this one settles something.
+            if m.lines > 0 && !ended && best.bytes == 0 {
+                if !trail.list_to(t, p + m.lines, q + m.lines) { return .None }
+                trail.ranks[row_start(row) + i] = (rank + m.lines).to_u32()
+            }
+            i += 1
+        }
+        if ended || best.bytes > 0 {
+            trail.record_listed(mut script, mut from, row, best)
+            return .Some(if ended { Found.End } else { Found.Anchor })
+        }
+    }
+}
+
+/// The place where a search ends, `at` deletions into the last row, and the equal bytes before it.
+@derive(Copy)
+priv struct Best { bytes: u64, at: u64, x: u64, y: u64, rank: u64 }
+
+/// Where row `d` starts in `ranks`. There is a zero before and behind each row.
+@inline(always)
+@overflow(wrap)
+priv fn row_start(d: u64) -> u64 { d * (d + 3) / 2 + 1 }
+
+/// The new lines passed where `rank` is reached `i` deletions into row `d`.
+@inline(always)
+@overflow(wrap)
+priv fn new_lines(rank: u64, d: u64, i: u64) -> u64 { rank - 1 + d - 2 * i }
+
+/// Lists the lines up to `p` and `q`, if there is room for them.
+priv fn Trail.list_to(mut trail: Trail, t: Texts, p: u64, q: u64) -> bool {
+    if p >= LISTED_MOST || q >= LISTED_MOST { return false }
+    if p >= trail.old.starts.len() { trail.old.list_to(t.a, p, t.a_end) }
+    if q >= trail.new.starts.len() { trail.new.list_to(t.b, q, t.b_end) }
+    true
+}
+
+/// What deleting a line and adding one start from to get to `(d, i)`, or zeros where that cannot be.
+@inline(always)
+@overflow(wrap)
+priv fn ways_to(ranks: [u32], d: u64, i: u64, old_count: u64, new_count: u64) -> (u64, u64) {
+    let before = row_start(d - 1) + i
+    let (del, ins) = (ranks[before - 1].to_u64(), ranks[before].to_u64())
+    (if del > old_count { 0 } else { del }, if ins == 0 || new_lines(ins, d - 1, i) >= new_count { 0 } else { ins })
+}
+
+/// Fills row `d` from `i` on as far as the lines behind each edit differ. It gives the first place where they
+/// may be equal or are not listed, or the one behind the row.
+@inline(never)
+@overflow(wrap)
+priv fn Trail.next_equal(mut trail: Trail, d: u64, i: u64) -> u64 {
+    let (old, new) = (trail.old.heads.view_of(), trail.new.heads.view_of())
+    let (old_count, new_count) = (trail.old.count, trail.new.count)
+    let ranks = trail.ranks.view_of_mut()
+    let row = row_start(d)
+    for k in i..d + 1 {
+        let (del, ins) = ways_to(ranks, d, k, old_count, new_count)
+        // Which of the two gets further is hard to guess, so neither has a branch of its own.
+        let rank = if del + ins == 0 { 0 } else if del >= ins { del + 1 } else { ins }
+        ranks[row + k] = rank.to_u32()
+        if rank == 0 { continue }
+        let (p, q) = (rank - 1, new_lines(rank, d, k))
+        if p >= old.len || q >= new.len || old[p] == new[q] { return k }
+    }
+    d + 1
+}
+
+/// Walks back from `best` in `row`, then writes the edits it crossed in order.
+priv fn Trail.record_listed(trail: Trail, mut script: Script, mut from: Place, row: u64, best: Best) {
+    let deleted: Vec<bool> = Vec.with_capacity(row)
+    let (d, at) = (row, best.at)
+    while d > 0 {
+        let (del, ins) = ways_to(trail.ranks, d, at, trail.old.count, trail.new.count)
+        deleted.push(del > 0 && del >= ins)
+        if del > 0 && del >= ins { at -= 1 }
+        d -= 1
+    }
+    let dels: u64 = 0
+    for d in 0..row {
+        let rank = trail.ranks[row_start(d) + dels].to_u64()
+        let unchanged = from.unchanged + rank - 1 - dels
+        if deleted[row - 1 - d] {
+            add_run(mut script.old, trail.old.run_at(rank - 1, unchanged))
+            dels += 1
+        } else {
+            add_run(mut script.new, trail.new.run_at(new_lines(rank, d, dels), unchanged))
+        }
+    }
+    from.x = best.x
+    from.y = best.y
+    from.unchanged += best.rank - 1 - best.at
+}
+
+/// Line `i` as a change.
+priv fn Listing.run_at(l: Listing, i: u64, unchanged: u64) -> Run { Run { unchanged, count: 1, at: l.starts[i], bytes: l.starts[i + 1] - l.starts[i] } }
+
+/// `search_direct` that lists no lines.
+priv fn search_unlisted(t: Texts, mut trail: Trail, mut script: Script, mut from: Place, budget: u64, anchors: bool) -> Found {
     let a = t.a
     let b = t.b
     trail.rows.clear()

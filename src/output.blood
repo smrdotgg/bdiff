@@ -100,7 +100,13 @@ priv fn push_lines(mut out: Out, d: [u8], from: u64, bytes: u64, mark: str, colo
 /// One change: what the old file loses and the new file gains at the same place. A side without
 /// lines keeps its position with a count of zero.
 @derive(Copy)
-priv struct Change { old: Run, new: Run }
+priv struct Change {
+    old: Run
+    new: Run
+    /// Lines before the change in each file.
+    old_line: u64
+    new_line: u64
+}
 
 /// Walks a script change by change.
 priv struct Changes {
@@ -126,30 +132,31 @@ priv fn Changes.next(mut c: Changes) -> Option<Change> {
     let use_new = has_new && (!has_old || new[c.j].unchanged <= old[c.i].unchanged)
     let r = if use_old { old[c.i] } else {
         let n = new[c.j]
-        Run { unchanged: n.unchanged, line: n.unchanged + c.old_lines, count: 0, at: n.at - c.new_bytes + c.old_bytes, bytes: 0 }
+        Run { unchanged: n.unchanged, count: 0, at: n.at - c.new_bytes + c.old_bytes, bytes: 0 }
     }
     let s = if use_new { new[c.j] } else {
-        Run { unchanged: r.unchanged, line: r.unchanged + c.new_lines, count: 0, at: r.at - c.old_bytes + c.new_bytes, bytes: 0 }
+        Run { unchanged: r.unchanged, count: 0, at: r.at - c.old_bytes + c.new_bytes, bytes: 0 }
     }
     if use_old { c.i += 1 }
     if use_new { c.j += 1 }
     c.old_bytes += r.bytes
     c.new_bytes += s.bytes
+    let found = Change { old: r, new: s, old_line: r.unchanged + c.old_lines, new_line: r.unchanged + c.new_lines }
     c.old_lines += r.count
     c.new_lines += s.count
-    .Some(Change { old: r, new: s })
+    .Some(found)
 }
 
 /// `first,last` in the normal format, or the line before an empty range.
-priv fn push_normal_range(mut buf: std.bytes.Bytes, r: Run) {
-    if r.count == 0 {
-        buf.push_u64(r.line)
+priv fn push_normal_range(mut buf: std.bytes.Bytes, line: u64, count: u64) {
+    if count == 0 {
+        buf.push_u64(line)
         return
     }
-    buf.push_u64(r.line + 1)
-    if r.count > 1 {
+    buf.push_u64(line + 1)
+    if count > 1 {
         buf.push_byte(',')
-        buf.push_u64(r.line + r.count)
+        buf.push_u64(line + count)
     }
 }
 
@@ -157,9 +164,9 @@ pub fn write_normal(a: [u8], b: [u8], s: Script, mut out: Out) needs { std.sys.S
     let changes = Changes { script: s }
     while changes.next() is .Some(c) {
         if out.color { out.buf.push_str(CYAN) }
-        push_normal_range(mut out.buf, c.old)
+        push_normal_range(mut out.buf, c.old_line, c.old.count)
         out.buf.push_byte(if c.old.count == 0 { 'a' } else if c.new.count == 0 { 'd' } else { 'c' })
-        push_normal_range(mut out.buf, c.new)
+        push_normal_range(mut out.buf, c.new_line, c.new.count)
         if out.color { out.buf.push_str(PLAIN) }
         out.buf.push_byte('\n')
         push_lines(mut out, a, c.old.at, c.old.bytes, "< ", RED)?
@@ -204,13 +211,13 @@ pub fn write_unified(a: [u8], b: [u8], s: Script, context: u64, mut out: Out) ne
             to = next_line(a, to, a.len)
             after += 1
         }
-        let old_lines = last.old.line + last.old.count + after - (first.old.line - before)
-        let new_lines = last.new.line + last.new.count + after - (first.new.line - before)
+        let old_lines = last.old_line + last.old.count + after - (first.old_line - before)
+        let new_lines = last.new_line + last.new.count + after - (first.new_line - before)
         if out.color { out.buf.push_str(CYAN) }
         out.buf.push_str("@@ -")
-        push_unified_range(mut out.buf, first.old.line - before, old_lines)
+        push_unified_range(mut out.buf, first.old_line - before, old_lines)
         out.buf.push_str(" +")
-        push_unified_range(mut out.buf, first.new.line - before, new_lines)
+        push_unified_range(mut out.buf, first.new_line - before, new_lines)
         out.buf.push_str(" @@")
         if out.color { out.buf.push_str(PLAIN) }
         out.buf.push_byte('\n')

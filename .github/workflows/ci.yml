@@ -24,12 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/blood
-      - name: Install GNU diff and patch
-        if: runner.os == 'macOS'
-        run: |
-          brew install --quiet diffutils gpatch
-          echo "$(brew --prefix gpatch)/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix diffutils)/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/gnu
       - run: blood check
       - run: blood test
       - run: blood build -o build/bdiff

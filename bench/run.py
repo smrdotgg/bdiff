@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Times bdiff against other diff programs on bench/corpus.
 
-  bench/run.py [CASE]... [--runs N] [--tool NAME=PATH]... [--algorithms] [--report DIR]
+  bench/run.py [CASE | generated | real]... [--runs N] [--tool NAME=PATH]... [--algorithms] [--report DIR]
 
 Runs alternate between the programs, and each row shows the fastest run. The number of changed lines
 shows whether a program is fast only because its diff is longer. "Memory" is what the program
@@ -24,6 +24,8 @@ CASES = {
     "sqlite": (SQLITE.format(3440000), SQLITE.format(3500000), "SQLite 3.44 to 3.50, one 9 MB file"),
     "linux": ("linux/a", "linux/b", "Linux 6.6 to 6.7, whole tree"),
 }
+REAL = ["sqlite", "linux"]
+GROUPS = {"generated": [c for c in CASES if c not in REAL], "real": REAL}
 MEGABYTE = 1 << 20
 MAXRSS_UNIT = 1 if sys.platform == "darwin" else 1024
 ENV = {**os.environ, "LC_ALL": "C", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
@@ -108,7 +110,8 @@ def main():
     p.add_argument("--no-rivals", action="store_true")
     p.add_argument("--report", type=Path, help="write report.md and results.json here")
     o = p.parse_args()
-    if not (C / "same.new").exists(): shutil.copyfile(C / "few.old", C / "same.new")
+    cases = [c for name in o.cases or GROUPS for c in GROUPS.get(name, [name])]
+    if "same" in cases and not (C / "same.new").exists(): shutil.copyfile(C / "few.old", C / "same.new")
     mine = str(ROOT.parent / "build/bdiff")
     programs = {"bdiff": mine}
     if not o.no_rivals: programs |= {"GNU diff": shutil.which("diff"), "git diff": shutil.which("git")}
@@ -118,7 +121,7 @@ def main():
     results = {}
     with tempfile.TemporaryDirectory(dir=in_memory) as tmp:
         out = tmp + "/out"
-        for case in o.cases or CASES:
+        for case in cases:
             old, new = (str(C / x) for x in CASES[case][:2])
             flags = ["-ru"] if os.path.isdir(old) else ["-u"]
             tools = {n: [path, *(git if n == "git diff" else flags)] for n, path in programs.items()}

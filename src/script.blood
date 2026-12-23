@@ -1,11 +1,11 @@
 namespace bdiff
 
 /// Changed lines in one file. `unchanged` counts the lines before them that both files share,
-/// so a deletion and an insertion with equal `unchanged` are one change.
+/// so a deletion and an insertion with equal `unchanged` are one change. `at` and `bytes` place it in
+/// the file.
 @derive(Copy, Eq, Show)
 pub struct Run {
     pub unchanged: u64
-    pub line: u64
     pub count: u64
     pub at: u64
     pub bytes: u64
@@ -41,13 +41,11 @@ pub fn changed_lines(runs: Vec<Run>) -> u64 {
     n
 }
 
-/// Where the search stands: two line starts and the lines behind each.
+/// Where the search stands: a line start in each file and the equal lines behind it.
 @derive(Copy, Eq, Show)
 pub struct Place {
     pub x: u64
     pub y: u64
-    pub line_x: u64
-    pub line_y: u64
     pub unchanged: u64
 }
 

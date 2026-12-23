@@ -64,7 +64,6 @@ priv fn step_up(d: [u8], mut r: Run, lo: u64) -> bool {
     if !std.bytes.eq(d[above..r.at], d[last..end]) { return false }
     r.at = above
     r.bytes = last - above
-    r.line -= 1
     r.unchanged -= 1
     true
 }
@@ -79,7 +78,6 @@ priv fn step_down(d: [u8], mut r: Run, hi: u64) -> bool {
     if !std.bytes.eq(d[r.at..first], d[end..below]) { return false }
     r.at = first
     r.bytes = below - first
-    r.line += 1
     r.unchanged += 1
     true
 }

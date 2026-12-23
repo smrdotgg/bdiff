@@ -2,7 +2,7 @@ namespace bdiff
 
 /// `len` equal lines in a row, by line number within the window.
 @derive(Copy)
-priv struct Span { x: u64, y: u64, len: u64 }
+priv struct Span { x: u32, y: u32, len: u32 }
 
 /// Scratch for the hashed search, reused between windows.
 pub struct Window {
@@ -52,8 +52,6 @@ pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Plac
     }
     from.x += w.table.old.starts[pen.x].to_u64()
     from.y += w.table.new.starts[pen.y].to_u64()
-    from.line_x += pen.x
-    from.line_y += pen.y
     from.unchanged = pen.unchanged
     true
 }
@@ -64,8 +62,8 @@ priv fn line_spans(matches: [Match], kept_old: [u32], kept_new: [u32], mut spans
     let s = Span { x: 0, y: 0, len: 0 }
     for m in matches {
         for i in 0..m.len {
-            let x = kept_old[m.x + i].to_u64()
-            let y = kept_new[m.y + i].to_u64()
+            let x = kept_old[(m.x + i).to_u64()]
+            let y = kept_new[(m.y + i).to_u64()]
             if s.len > 0 && x == s.x + s.len && y == s.y + s.len {
                 s.len += 1
             } else {
@@ -78,7 +76,8 @@ priv fn line_spans(matches: [Match], kept_old: [u32], kept_new: [u32], mut spans
 }
 
 priv fn is_anchor(a: [u8], base: u64, starts: [u32], s: Span) -> bool {
-    s.len >= ANCHOR_LINES && !repeats(a, base + starts[s.x].to_u64(), base + starts[s.x + s.len].to_u64())
+    s.len.to_u64() >= ANCHOR_LINES
+        && !repeats(a, base + starts[s.x.to_u64()].to_u64(), base + starts[(s.x + s.len).to_u64()].to_u64())
 }
 
 /// How far the window has been written to the script, in lines from its start.
@@ -90,7 +89,7 @@ priv fn change_to(old: [u32], new: [u32], from: Place, x: u64, y: u64, mut pen: 
     if x > pen.x {
         let at = old[pen.x].to_u64()
         add_run(mut script.old, Run {
-            unchanged: pen.unchanged, line: from.line_x + pen.x, count: x - pen.x,
+            unchanged: pen.unchanged, count: x - pen.x,
             at: from.x + at, bytes: old[x].to_u64() - at,
         })
         pen.x = x
@@ -98,7 +97,7 @@ priv fn change_to(old: [u32], new: [u32], from: Place, x: u64, y: u64, mut pen: 
     if y > pen.y {
         let at = new[pen.y].to_u64()
         add_run(mut script.new, Run {
-            unchanged: pen.unchanged, line: from.line_y + pen.y, count: y - pen.y,
+            unchanged: pen.unchanged, count: y - pen.y,
             at: from.y + at, bytes: new[y].to_u64() - at,
         })
         pen.y = y
@@ -107,16 +106,17 @@ priv fn change_to(old: [u32], new: [u32], from: Place, x: u64, y: u64, mut pen: 
 
 /// Records `s` as unchanged after comparing its bytes. Lines that only share a hash stay changed.
 priv fn keep_equal(t: Texts, old: [u32], new: [u32], from: Place, s: Span, mut pen: Pen, mut script: Script) {
+    let (x, y, len) = (s.x.to_u64(), s.y.to_u64(), s.len.to_u64())
     let same = std.bytes.eq(
-        t.a[from.x + old[s.x].to_u64()..from.x + old[s.x + s.len].to_u64()],
-        t.b[from.y + new[s.y].to_u64()..from.y + new[s.y + s.len].to_u64()],
+        t.a[from.x + old[x].to_u64()..from.x + old[x + len].to_u64()],
+        t.b[from.y + new[y].to_u64()..from.y + new[y + len].to_u64()],
     )
     if same {
-        change_to(old, new, from, s.x, s.y, mut pen, mut script)
-        pen.x += s.len
-        pen.y += s.len
-        pen.unchanged += s.len
-    } else if s.len > 1 {
+        change_to(old, new, from, x, y, mut pen, mut script)
+        pen.x += len
+        pen.y += len
+        pen.unchanged += len
+    } else if len > 1 {
         for i in 0..s.len { keep_equal(t, old, new, from, Span { x: s.x + i, y: s.y + i, len: 1 }, mut pen, mut script) }
     }
 }

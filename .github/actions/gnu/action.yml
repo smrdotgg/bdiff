@@ -1,0 +1,29 @@
+name: Install GNU diff and patch
+description: Puts GNU diff 3.10, the version in Ubuntu 24.04, and GNU patch on PATH.
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'macOS'
+      id: cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ~/gnu
+        key: diffutils-3.10-${{ runner.os }}-${{ runner.arch }}
+    - if: runner.os == 'macOS' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        curl -fsSLO --retry 5 https://ftp.gnu.org/gnu/diffutils/diffutils-3.10.tar.xz
+        echo "90e5e93cc724e4ebe12ede80df1634063c7a855692685919bfe60b556c9bd09e  diffutils-3.10.tar.xz" | shasum -a 256 -c -
+        tar xJf diffutils-3.10.tar.xz
+        cd diffutils-3.10
+        ./configure --quiet --prefix="$HOME/gnu" CFLAGS=-O2
+        make -j4 >/dev/null
+        make install >/dev/null
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install --quiet gpatch
+        echo "$(brew --prefix gpatch)/libexec/gnubin" >> "$GITHUB_PATH"
+        echo "$HOME/gnu/bin" >> "$GITHUB_PATH"

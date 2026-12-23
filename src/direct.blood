@@ -51,8 +51,6 @@ pub fn search_direct(t: Texts, mut trail: Trail, mut script: Script, mut from: P
     let first = match_lines(a, from.x, t.a_end, b, from.y, t.b_end)
     from.x += first.bytes
     from.y += first.bytes
-    from.line_x += first.lines
-    from.line_y += first.lines
     from.unchanged += first.lines
     if from.x == t.a_end && from.y == t.b_end { return .End }
     trail.rows.clear()
@@ -123,19 +121,16 @@ priv fn record(t: Texts, rows: [Reach], mut script: Script, mut from: Place, row
         let same = from.unchanged + passed - dels
         if deleted[row - 1 - d] {
             let bytes = next_line(t.a, p.x, t.a_end) - p.x
-            add_run(mut script.old, Run { unchanged: same, line: from.line_x + passed, count: 1, at: p.x, bytes })
+            add_run(mut script.old, Run { unchanged: same, count: 1, at: p.x, bytes })
             dels += 1
         } else {
             let bytes = next_line(t.b, p.y, t.b_end) - p.y
-            let line = from.line_y + passed + d - 2 * dels
-            add_run(mut script.new, Run { unchanged: same, line, count: 1, at: p.y, bytes })
+            add_run(mut script.new, Run { unchanged: same, count: 1, at: p.y, bytes })
         }
     }
     let end = rows[row * (row + 1) / 2 + i]
     let passed = end.rank - 1
     from.x = end.x
     from.y = end.y
-    from.line_x += passed
-    from.line_y += passed + row - 2 * i
     from.unchanged += passed - i
 }

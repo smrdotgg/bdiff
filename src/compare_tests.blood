@@ -3,7 +3,7 @@ namespace bdiff
 /// Rebuilds the new file from the old one and `s`, checking each run's place on the way.
 priv fn rebuild(a: [u8], b: [u8], s: Script) -> Vec<u8> needs { std.test.Asserts } {
     let out: Vec<u8> = []
-    let (at, line_x, line_y, unchanged): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (at, unchanged): (u64, u64) = (0, 0)
     let (i, j): (u64, u64) = (0, 0)
     while i < s.old.len() || j < s.new.len() {
         let u = std.num.min(
@@ -15,23 +15,19 @@ priv fn rebuild(a: [u8], b: [u8], s: Script) -> Vec<u8> needs { std.test.Asserts
             for c in a[at..end] { out.push(c) }
             at = end
             unchanged += 1
-            line_x += 1
-            line_y += 1
         }
         if i < s.old.len() && s.old[i].unchanged == u {
             let r = s.old[i]
-            assert r.at == at && r.line == line_x && r.count > 0
+            assert r.at == at && r.count > 0
             assert count_newlines(a, r.at, r.at + r.bytes) + (if a[r.at + r.bytes - 1] == '\n' { 0 } else { 1 }) == r.count
             at += r.bytes
-            line_x += r.count
             i += 1
         }
         if j < s.new.len() && s.new[j].unchanged == u {
             let r = s.new[j]
-            assert r.at == out.len() && r.line == line_y && r.count > 0
+            assert r.at == out.len() && r.count > 0
             assert count_newlines(b, r.at, r.at + r.bytes) + (if b[r.at + r.bytes - 1] == '\n' { 0 } else { 1 }) == r.count
             for c in b[r.at..r.at + r.bytes] { out.push(c) }
-            line_y += r.count
             j += 1
         }
     }
@@ -105,7 +101,7 @@ test "a change slides down to the end of its block" {
     let b = "one\n}\nnew\n}\ntwo\n}\n"
     let s = compare(a, b, Search {})
     assert s.old.len() == 0 && s.new.len() == 1
-    assert s.new[0].line == 2 && s.new[0].count == 2
+    assert s.new[0].unchanged == 2 && s.new[0].count == 2
 }
 
 test "Minimal is never longer than the others" (seed: u64) {

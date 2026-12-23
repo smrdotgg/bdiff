@@ -162,10 +162,10 @@ pub fn Table.grow(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from
     keep_shared(mut t.new, t.seen, IN_OLD)
 }
 
-/// Enlarges the table until `more` new ids leave a third of it free.
+/// Enlarges the table until `more` new ids leave a fifth of it free.
 priv fn Table.make_room(mut t: Table, more: u64) {
     let bits = t.bits
-    while (1u64 << bits) * 2 < (t.seen.len() + more) * 3 { bits += 1 }
+    while (1u64 << bits) * 4 < (t.seen.len() + more) * 5 { bits += 1 }
     if bits == t.bits { return }
     let old = std.mem.take(mut t.slots)
     zero_slots(mut t.slots, 1u64 << bits)

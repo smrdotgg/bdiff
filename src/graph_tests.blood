@@ -19,12 +19,13 @@ priv fn checked_length(g: Graph, xs: [u32], ys: [u32]) -> u64 needs { std.test.A
     let (x, y): (u64, u64) = (0, 0)
     let total: u64 = 0
     for m in g.matches {
-        assert m.x >= x && m.y >= y && m.len > 0
-        assert total == 0 || m.x > x || m.y > y
-        assert xs[m.x..m.x + m.len].eq(ys[m.y..m.y + m.len])
-        x = m.x + m.len
-        y = m.y + m.len
-        total += m.len
+        let (from_x, from_y, len) = (m.x.to_u64(), m.y.to_u64(), m.len.to_u64())
+        assert from_x >= x && from_y >= y && len > 0
+        assert total == 0 || from_x > x || from_y > y
+        assert xs[from_x..from_x + len].eq(ys[from_y..from_y + len])
+        x = from_x + len
+        y = from_y + len
+        total += len
     }
     assert x <= xs.len && y <= ys.len
     total

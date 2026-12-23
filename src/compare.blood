@@ -20,7 +20,7 @@ pub fn compare(a: [u8], b: [u8], how: Search) -> Script {
     if head.bytes == a.len && head.bytes == b.len { return script }
     let tail = match_tail(a, head.bytes, b, head.bytes)
     let t = Texts { a, b, a_end: a.len - tail, b_end: b.len - tail }
-    let from = Place { x: head.bytes, y: head.bytes, line_x: head.lines, line_y: head.lines, unchanged: head.lines }
+    let from = Place { x: head.bytes, y: head.bytes, unchanged: head.lines }
     if how.method is .Myers {
         search_nearby(t, how.method, how.window, mut script, mut from)
     } else {

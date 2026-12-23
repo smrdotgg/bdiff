@@ -28,13 +28,21 @@ priv fn comes_from_delete(rows: [Reach], before: u64, row: u64, i: u64, a_end: u
 /// Whether the lines before `end` repeat with a short period. Such a match says little about
 /// where the files line up again.
 pub fn repeats(d: [u8], from: u64, end: u64) -> bool {
-    let starts: [u64; 25] = [0; 25]
-    let at = end
-    for i in 0..25u64 {
-        starts[i] = at
-        if at > from { at = prev_line(d, at, from) }
-    }
+    if end == from { return false }
+    let starts: [u64; 25] = [end; 25]
+    let known: u64 = 1
+    let last = end - prev_line(d, end, from)
     for period in 1..=8u64 {
+        // The last line settles most cases, so only few lines are looked for.
+        while known <= period {
+            starts[known] = if starts[known - 1] > from { prev_line(d, starts[known - 1], from) } else { from }
+            known += 1
+        }
+        if starts[period] < last || !std.bytes.eq(d[end - last..end], d[starts[period] - last..starts[period]]) { continue }
+        while known < 25 {
+            starts[known] = if starts[known - 1] > from { prev_line(d, starts[known - 1], from) } else { from }
+            known += 1
+        }
         let span = starts[0] - starts[24 - period]
         let shift = starts[0] - starts[period]
         if span > 0 && std.bytes.eq(d[starts[0] - span..starts[0]], d[starts[0] - span - shift..starts[0] - shift]) { return true }
@@ -62,16 +70,24 @@ pub fn search_direct(t: Texts, mut trail: Trail, mut script: Script, mut from: P
         let best: u64 = 0
         let best_at: u64 = 0
         let ended = false
+        // What deleting a line and adding one start from. A rank of zero says that this cannot be.
+        let del = Reach { x: 0, y: 0, rank: 0 }
         for i in 0..=row {
-            let r = Reach { x: 0, y: 0, rank: 0 }
-            if comes_from_delete(trail.rows, before, row, i, t.a_end, t.b_end) {
-                let p = trail.rows[before + i - 1]
-                r = Reach { x: next_line(a, p.x, t.a_end), y: p.y, rank: p.rank + 1 }
-            } else if i < row && trail.rows[before + i].rank > 0 && trail.rows[before + i].y < t.b_end {
-                let p = trail.rows[before + i]
-                r = Reach { x: p.x, y: next_line(b, p.y, t.b_end), rank: p.rank }
+            let ins = if i < row { trail.rows[before + i] } else { Reach { x: 0, y: 0, rank: 0 } }
+            let del_rank = if del.x < t.a_end { del.rank } else { 0 }
+            let ins_rank = if ins.y < t.b_end { ins.rank } else { 0 }
+            if del_rank + ins_rank == 0 {
+                trail.rows.push(Reach { x: 0, y: 0, rank: 0 })
+                del = ins
+                continue
             }
-            if r.rank > 0 {
+            // Which of the two gets further is hard to guess, so neither has a branch of its own.
+            let deletes = del_rank >= ins_rank
+            let p = if deletes { del } else { ins }
+            let next = next_line(if deletes { a } else { b }, if deletes { p.x } else { p.y }, if deletes { t.a_end } else { t.b_end })
+            let r = Reach { x: if deletes { next } else { p.x }, y: if deletes { p.y } else { next }, rank: if deletes { del_rank + 1 } else { ins_rank } }
+            del = ins
+            if !differ_soon(a, r.x, t.a_end, b, r.y, t.b_end) {
                 let m = t.match_from(r.x, r.y)
                 r.x += m.bytes
                 r.y += m.bytes

@@ -65,6 +65,22 @@ test "match_lines counts the lines of long texts" (seed: u64) {
     }
 }
 
+test "lines that differ soon share no line" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let found: u64 = 0
+    for round in 0..400u64 {
+        let a = noise(mut r, 30, round % 2 == 0)
+        let b = a.clone()
+        for _ in 0..r.below(3) { if b.len() > 0 { b[r.below(b.len())] = if r.below(3) == 0 { '\n' } else { 'z' } } }
+        let x = if a.len() > 0 { r.below(a.len()) } else { 0 }
+        if differ_soon(a, x, a.len(), b, x, b.len()) {
+            found += 1
+            assert match_lines(a, x, a.len(), b, x, b.len()) == Common { bytes: 0, lines: 0 }
+        }
+    }
+    assert found > 0
+}
+
 test "line steps walk both ways" (seed: u64) {
     let r = std.rand.seeded(seed)
     for round in 0..50u64 {

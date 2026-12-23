@@ -142,16 +142,24 @@ pub fn match_tail(a: [u8], x: u64, b: [u8], y: u64) -> u64
     a.len - next_line(a, a.len - i, a.len)
 }
 
-/// The start of the line after the one holding `at`, or `end` when it is the last.
+/// Which of the 64 bytes from `at` on are newlines.
+@inline(always)
+priv fn newlines_64(d: [u8], at: u64) -> u64 {
+    (std.simd.u8x32.load(d, at) == '\n').bitmask().to_u64() | ((std.simd.u8x32.load(d, at + 32) == '\n').bitmask().to_u64() << 32)
+}
+
+/// The start of the line after the one holding `at`, or `end` when it is the last. Most lines end within 64
+/// bytes, and then it takes the same steps for all of them.
 @inline
 pub fn next_line(d: [u8], at: u64, end: u64) -> u64
     requires at <= end && end <= d.len
 {
     let i = at
-    while i + 32 <= end {
-        let newline = (std.simd.u8x32.load(d, i) == '\n').bitmask()
-        if newline != 0 { return i + newline.trailing_zeros().to_u64() + 1 }
-        i += 32
+    // This may look past the end, but not take anything from there.
+    while i < end && i + 64 <= d.len {
+        let newline = newlines_64(d, i)
+        if newline != 0 { return std.num.min(i + newline.trailing_zeros() + 1, end) }
+        i += 64
     }
     while i < end {
         if d[i] == '\n' { return i + 1 }
@@ -160,15 +168,31 @@ pub fn next_line(d: [u8], at: u64, end: u64) -> u64
     end
 }
 
+/// Whether the lines at `a[x]` and `b[y]` differ within their first 8 bytes. If not, they may still differ.
+@inline(always)
+@overflow(wrap)
+pub fn differ_soon(a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64) -> bool
+    requires x_end <= a.len && y_end <= b.len
+{
+    if x + 8 > x_end || y + 8 > y_end { return false }
+    let v = std.bytes.load_u64_le(a, x)
+    let differ = v ^ std.bytes.load_u64_le(b, y)
+    // The lowest top bit in `newline` belongs to the first newline.
+    let z = v ^ 0x0a0a_0a0a_0a0a_0a0a
+    let newline = (z - 0x0101_0101_0101_0101) & ~z & 0x8080_8080_8080_8080
+    // Equal as far as a newline means that a whole line is equal.
+    differ != 0 && (newline == 0 || newline.trailing_zeros() > differ.trailing_zeros())
+}
+
 /// The start of the line that ends at `at`, never before `from`. Both are line starts.
 pub fn prev_line(d: [u8], at: u64, from: u64) -> u64
     requires from < at && at <= d.len
 {
     let i = at - 1
-    while i >= from + 32 {
-        let newline = (std.simd.u8x32.load(d, i - 32) == '\n').bitmask()
-        if newline != 0 { return i - newline.leading_zeros().to_u64() }
-        i -= 32
+    while i > from && i >= 64 {
+        let newline = newlines_64(d, i - 64)
+        if newline != 0 { return std.num.max(i - newline.leading_zeros(), from) }
+        i -= 64
     }
     while i > from {
         if d[i - 1] == '\n' { return i }

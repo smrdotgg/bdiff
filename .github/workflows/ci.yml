@@ -1,0 +1,37 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: Install GNU diff and patch
+        if: runner.os == 'macOS'
+        run: |
+          brew install --quiet diffutils gpatch
+          echo "$(brew --prefix gpatch)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix diffutils)/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: blood build -o build/bdiff
+      - name: Compare with GNU diff and rebuild files with GNU patch
+        run: python3 tests/parity.py --rounds 200 --seed "$GITHUB_RUN_NUMBER"

@@ -1,0 +1,33 @@
+name: Install Blood
+description: Puts the pinned Blood compiler, and the Clang and lld it needs, on PATH.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: 0.0.19
+        OS_ARCH: ${{ runner.os }}-${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        case $OS_ARCH in
+          Linux-X64) host=linux-x86_64 sum=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+          Linux-ARM64) host=linux-arm64 sum=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;;
+          macOS-ARM64) host=macos-arm64 sum=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+          *) echo "::error::no Blood compiler for $OS_ARCH"; exit 1 ;;
+        esac
+        dir=$RUNNER_TEMP/blood
+        mkdir -p "$dir"
+        curl -fsSL --retry 5 -o "$dir.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$host.tar.gz"
+        echo "$sum  $dir.tar.gz" | shasum -a 256 -c -
+        tar xzf "$dir.tar.gz" -C "$dir"
+        bin=$(dirname "$(find "$dir" -type f -name blood -perm -u+x | head -n 1)")
+        echo "$bin" >> "$GITHUB_PATH"
+        echo "BLOOD_DIR=$bin" >> "$GITHUB_ENV"
+        if [ "$RUNNER_OS" = Linux ]; then
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang-19 lld-19
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+          echo BLOOD_CC=/usr/lib/llvm-19/bin/clang >> "$GITHUB_ENV"
+        fi
+    - shell: bash
+      run: blood --version

@@ -76,7 +76,7 @@ priv fn write_batch(o: Options, batch: Vec<Node>, mut out: Out) -> u8
     let most = if std.os.target() is .MacOs { MACOS_TASKS } else { std.u64.MAX }
     let tasks = std.num.min(std.num.min(std.tasks.Tasks.width(), most), batch.len() / RUN_FILES + 1)
     let like = Out.holding(out)
-    let turns = Turns.open(batch.len(), mut out)
+    let turns = Turns.open(batch.len(), mut out, false)
     std.tasks.parallel_for(tasks, { _ => visit_files(o, batch, turns, like) })
     turns.close(mut out)?
 }

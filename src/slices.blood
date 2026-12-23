@@ -120,7 +120,7 @@ pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, s
     let like = Out.holding(out)
     while done < slices.len() {
         let wave = slices[done..std.num.min(done + WAVE, slices.len())]
-        let turns = Turns.open(wave.len, mut out)
+        let turns = Turns.open(wave.len, mut out, true)
         std.tasks.parallel_for(std.num.min(tasks, wave.len), { i => write_shares(j, shape, wave, turns, like, i < LASTING_TASKS) })
         let _ = turns.close(mut out)?
         done += wave.len

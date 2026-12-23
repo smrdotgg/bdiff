@@ -26,7 +26,7 @@ test "shares are written in order whatever order they are made in" (seed: u64) {
         for _ in 0..50 {
             let count = r.below(400)
             let out = Out.holding(Out.new(false, ""))
-            let t = Turns.open(count, mut out)
+            let t = Turns.open(count, mut out, count % 2 == 0)
             std.tasks.parallel_for(1 + r.below(8), { _ => number_shares(t) })
             assert t.close(mut out)? == if count > 7 { DIFFERENT } else { SAME }
             let want = std.bytes.Bytes.new()

@@ -45,13 +45,15 @@ pub linear struct Turns {
     pub desk: std.sync.Mutex<Desk>
     priv claimed: std.sync.Atomic<u64>
     priv waiting: std.sync.Atomic<u64>
-    /// Room of shares that are written.
+    /// Room of shares that are written, if `reuses` says that other shares will use it.
     priv spare: std.sync.Mutex<Vec<std.bytes.Bytes>>
+    priv reuses: bool
     count: u64
 }
 
-/// Starts output of `count` shares, to be written to `out`. `close` gives `out` back.
-pub fn Turns.open(count: u64, mut out: Out) -> Turns {
+/// Starts output of `count` shares, to be written to `out`. `close` gives `out` back. With `reuses`, room of
+/// shares that are written is kept for `spare_room`.
+pub fn Turns.open(count: u64, mut out: Out, reuses: bool) -> Turns {
     let ready: Vec<Option<Share>> = []
     for _ in 0..count { ready.push(.None) }
     let empty = Out.holding(out)
@@ -61,6 +63,7 @@ pub fn Turns.open(count: u64, mut out: Out) -> Turns {
         claimed: std.sync.Atomic.new(0u64),
         waiting: std.sync.Atomic.new(0u64),
         spare: std.sync.Mutex.new([]),
+        reuses,
         count,
     }
 }
@@ -103,9 +106,10 @@ priv fn Turns.write_ready(t: Turns, goes_on: bool) -> Option<u64> needs { std.sy
             let _ = t.claimed.fetch_add(t.count, .Relaxed)
             return .None
         }
-        let room = std.mem.replace(mut share.out.buf, std.bytes.Bytes.new())
-        let held: Option<std.bytes.Bytes> = .Some(move room)
-        t.spare.with({ mut s => if std.mem.replace(mut held, .None) is .Some(b) { s.push(b) } })
+        if t.reuses {
+            let held: Option<std.bytes.Bytes> = .Some(std.mem.replace(mut share.out.buf, std.bytes.Bytes.new()))
+            t.spare.with({ mut s => if std.mem.replace(mut held, .None) is .Some(b) { s.push(b) } })
+        }
         if share.later { return .Some(at) }
     }
 }

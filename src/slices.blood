@@ -11,10 +11,10 @@ priv const WAVE: u64 = 128
 /// only the part between the bytes `from` and `to` of the lines it shows.
 @derive(Copy)
 pub struct Slice {
-    at: Walk
-    changes: u64
-    from: u64 = 0
-    to: u64 = std.u64.MAX
+    pub at: Walk
+    pub changes: u64
+    pub from: u64 = 0
+    pub to: u64 = std.u64.MAX
 }
 
 /// Writes the part that is in this slice of the lines in `d[at..at + bytes]`. `before` counts the bytes the
@@ -28,7 +28,7 @@ pub fn Slice.push_part(slice: Slice, mut out: Out, o: Options, d: [u8], at: u64,
 }
 
 /// The first line start at least `n` bytes after `at` in the lines `d[at..at + bytes]`, or their end.
-priv fn line_from(d: [u8], at: u64, bytes: u64, n: u64) -> u64 {
+pub fn line_from(d: [u8], at: u64, bytes: u64, n: u64) -> u64 {
     if n == 0 { return at }
     if n >= bytes { return at + bytes }
     next_line(d, at + n - 1, at + bytes)
@@ -85,7 +85,12 @@ priv fn Job.slices_between(j: Job, shape: Shape, from: Walk, to: Walk) -> Vec<Sl
     slices
 }
 
-priv fn write_slice(j: Job, shape: Shape, slice: Slice, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Writes a slice of about `size` bytes.
+priv fn write_slice(j: Job, shape: Shape, slice: Slice, size: u64, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if j.is_plain(out) {
+        write_plain_slice(j, shape, slice, size, mut out)?
+        return
+    }
     match shape {
         .Lines => write_normal_slice(j, slice, mut out)?,
         .Hunks => write_unified_slice(j, slice, mut out)?,
@@ -95,14 +100,17 @@ priv fn write_slice(j: Job, shape: Shape, slice: Slice, mut out: Out) needs { st
 /// Writes a whole script. A long one is written by several tasks.
 pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let all = Slice { at: Walk {}, changes: std.u64.MAX }
-    if out.held || j.script.old.len() + j.script.new.len() < SLICE_BYTES / CHANGE_BYTES && changed_bytes(j.script.old) + changed_bytes(j.script.new) < 2 * SLICE_BYTES {
-        write_slice(j, shape, all, mut out)?
+    let runs = j.script.old.len() + j.script.new.len()
+    let changed = changed_bytes(j.script.old) + changed_bytes(j.script.new)
+    let size = changed + changed / 32 + runs * CHANGE_BYTES * 4
+    let tasks = std.tasks.Tasks.width()
+    if out.held || tasks == 1 || runs < SLICE_BYTES / CHANGE_BYTES && changed < 2 * SLICE_BYTES {
+        write_slice(j, shape, all, size, mut out)?
         return
     }
     let slices = j.slices(shape)
-    let tasks = std.tasks.Tasks.width()
-    if tasks == 1 || slices.len() < 3 {
-        write_slice(j, shape, all, mut out)?
+    if slices.len() < 3 {
+        write_slice(j, shape, all, size, mut out)?
         return
     }
     let done: u64 = 0
@@ -119,7 +127,7 @@ pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, s
 priv fn make_slice(j: Job, shape: Shape, slice: Slice, mut made: Out) needs { std.sys.Stdio } {
     made.buf.reserve(SLICE_BYTES + SLICE_BYTES / 4)
     // Nothing is written yet, so nothing can go wrong.
-    let _ = try write_slice(j, shape, slice, mut made)
+    let _ = try write_slice(j, shape, slice, SLICE_BYTES + SLICE_BYTES / 4, mut made)
 }
 
 /// Writes slices of a wave until there are none left.

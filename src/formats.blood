@@ -136,7 +136,7 @@ priv fn push_range(mut buf: std.bytes.Bytes, line: u64, count: u64, comma: u8) {
 }
 
 /// The letter of a change: added, deleted or changed.
-priv fn Change.letter(c: Change) -> u8 { if c.old.count == 0 { 'a' } else if c.new.count == 0 { 'd' } else { 'c' } }
+pub fn Change.letter(c: Change) -> u8 { if c.old.count == 0 { 'a' } else if c.new.count == 0 { 'd' } else { 'c' } }
 
 /// Writes the changes of a slice in the normal format.
 pub fn write_normal_slice(j: Job, slice: Slice, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -329,7 +329,7 @@ pub fn Job.starts_hunk(j: Job, before: Walk, c: Change) -> bool {
 }
 
 /// The number of context lines after the last change of a hunk and their end in the old file.
-priv fn lines_after(j: Job, c: Change) -> (u64, u64) {
+pub fn lines_after(j: Job, c: Change) -> (u64, u64) {
     let (to, new_to) = (c.old.at + c.old.bytes, c.new.at + c.new.bytes)
     let after: u64 = 0
     while after < j.o.context && to < j.a.len && new_to < j.b.len {
@@ -340,9 +340,19 @@ priv fn lines_after(j: Job, c: Change) -> (u64, u64) {
     (after, to)
 }
 
-/// Writes the line that starts a hunk, and the context before its first change `c`. `at` is behind
-/// that change.
-priv fn push_hunk_start(j: Job, before: Walk, c: Change, at: Walk, same: Mark, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// What the line that starts a hunk says, and where the context before its first change starts.
+@derive(Copy)
+pub struct HunkStart {
+    pub old_line: u64
+    pub old_lines: u64
+    pub new_line: u64
+    pub new_lines: u64
+    pub from: u64
+}
+
+/// The start of the hunk whose first change is `c`. The walk is at `before` ahead of that change and at `at`
+/// behind it.
+pub fn hunk_start(j: Job, before: Walk, c: Change, at: Walk) -> HunkStart {
     let last = c
     let ahead = at
     loop {
@@ -355,15 +365,24 @@ priv fn push_hunk_start(j: Job, before: Walk, c: Change, at: Walk, same: Mark, m
     let from = c.old.at
     for _ in 0..lines { from = prev_line(j.a, from, 0) }
     let (after, _) = lines_after(j, last)
+    HunkStart {
+        old_line: c.old_line - lines, old_lines: last.old_line + last.old.count + after - (c.old_line - lines),
+        new_line: c.new_line - lines, new_lines: last.new_line + last.new.count + after - (c.new_line - lines), from,
+    }
+}
+
+/// Writes the line that starts a hunk, and the context before its first change `c`.
+priv fn push_hunk_start(j: Job, before: Walk, c: Change, at: Walk, same: Mark, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = hunk_start(j, before, c, at)
     if out.color { out.buf.push_str(j.o.colors.place) }
     out.buf.push_str("@@ -")
-    push_unified_range(mut out.buf, c.old_line - lines, last.old_line + last.old.count + after - (c.old_line - lines))
+    push_unified_range(mut out.buf, h.old_line, h.old_lines)
     out.buf.push_str(" +")
-    push_unified_range(mut out.buf, c.new_line - lines, last.new_line + last.new.count + after - (c.new_line - lines))
+    push_unified_range(mut out.buf, h.new_line, h.new_lines)
     out.buf.push_str(" @@")
     if out.color { out.buf.push_str(j.o.colors.plain) }
     out.buf.push_byte('\n')
-    push_lines(mut out, j.o, j.a, from, c.old.at - from, same, "")?
+    push_lines(mut out, j.o, j.a, h.from, c.old.at - h.from, same, "")?
 }
 
 pub fn write_unified(j: Job, mut out: Out) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {

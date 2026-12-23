@@ -1,0 +1,95 @@
+namespace bdiff
+
+/// Lines of all lengths, now and then the one before again.
+priv fn some_lines(mut r: std.rand.Rng, count: u64, longest: u64, ended: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count {
+        let n = r.below(if r.below(9) == 0 { longest * 5 } else { longest })
+        for _ in 0..n { out.push('a' + r.below(20).to_u8()) }
+        if ended || i + 1 < count { out.push('\n') }
+    }
+    out
+}
+
+/// A copy of `d` with other lines here and there, and the script that makes it.
+priv fn some_changes(mut r: std.rand.Rng, d: Vec<u8>, rate: u64) -> (Vec<u8>, Script) {
+    let out: Vec<u8> = []
+    let script = Script.new()
+    let at: u64 = 0
+    let unchanged: u64 = 0
+    while at < d.len() {
+        let next = next_line(d, at, d.len())
+        if r.below(rate) > 0 || d[next - 1] != '\n' {
+            out.append_copy(std.slice.to_vec(d.view_of()[at..next]))
+            unchanged += 1
+            at = next
+            continue
+        }
+        let kind = r.below(3)
+        if kind < 2 {
+            add_run(mut script.old, Run { unchanged, count: 1, at, bytes: next - at })
+            at = next
+        }
+        if kind > 0 {
+            let more = some_lines(mut r, 1 + r.below(4), 50, true)
+            let count: u64 = 0
+            for c in more { if c == '\n' { count += 1 } }
+            add_run(mut script.new, Run { unchanged, count, at: out.len(), bytes: more.len() })
+            out.append_copy(more)
+        }
+    }
+    (move out, move script)
+}
+
+test "a sheet writes what does not fit" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.Stdio.Capture } {
+        let o = Options {}
+        for shape in [Shape.Hunks, Shape.Lines] {
+            let old = some_lines(mut r, 9000, 60, false)
+            let (new, script) = some_changes(mut r, old, 3)
+            let j = Job { o, a: old.view_of(), b: new.view_of(), script }
+            let whole = Slice { at: Walk {}, changes: std.u64.MAX }
+            let (x, y) = (Out { held: false, ..silent() }, silent())
+            x.buf.push_str("before\n")
+            y.buf.push_str("before\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            let _ = try write_plain_slice(j, shape, whole, 1_000_000, mut x)
+            assert std.sys.Stdio.Capture.stdout_bytes().len() > 0
+            let _ = try x.flush()
+            let _ = try {
+                match shape {
+                    .Hunks => write_unified_slice(j, whole, mut y)?,
+                    .Lines => write_normal_slice(j, whole, mut y)?,
+                }
+            }
+            assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes(), y.buf.view_of())
+        }
+    }
+}
+
+priv fn silent() -> Out { Out { buf: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), color: false, held: true, name: "bdiff" } }
+
+test "a sheet gets the same text as line by line" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    provide { std.sys.Stdio.Capture } {
+        for round in 0..60u64 {
+            let old = some_lines(mut r, r.below(400), 1 + r.below(90), round % 3 > 0)
+            let (new, script) = some_changes(mut r, old, 1 + r.below(12))
+            let o = Options { context: r.below(5), look: Look { initial_tab: round % 5 == 0 } }
+            let j = Job { o, a: old.view_of(), b: new.view_of(), script }
+            let whole = Slice { at: Walk {}, changes: std.u64.MAX }
+            let slices = [whole, Slice { from: r.below(200), to: 200 + r.below(300), ..whole }]
+            for slice in slices {
+                let (x, y) = (silent(), silent())
+                let _ = try write_plain_slice(j, .Hunks, slice, r.below(3000), mut x)
+                let _ = try write_unified_slice(j, slice, mut y)
+                assert std.bytes.eq(x.buf.view_of(), y.buf.view_of())
+                let (p, q) = (silent(), silent())
+                let _ = try write_plain_slice(j, .Lines, slice, r.below(3000), mut p)
+                let _ = try write_normal_slice(j, slice, mut q)
+                assert std.bytes.eq(p.buf.view_of(), q.buf.view_of())
+            }
+        }
+    }
+}

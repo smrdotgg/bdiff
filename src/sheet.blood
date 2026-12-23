@@ -1,0 +1,291 @@
+// Kernel: copy_ended and copy_short copy lines 64 bytes at a time, whatever their length.
+// Reference: src/formats.blood#write_unified_slice and write_normal_slice
+// Test: src/sheet_tests.blood#a sheet gets the same text as line by line
+namespace bdiff
+
+/// Text that a sheet holds before it is written.
+priv const SHEET_BYTES: u64 = 262_144
+/// Room behind the text that a copy may write to and leave.
+priv const SHEET_SLACK: u64 = 256
+/// Bytes of a file whose lines are found at a time, and the longest text whose lines are found one by one.
+priv const COPY_BYTES: u64 = 4096
+priv const COPY_SHORT: u64 = 256
+
+/// What stands before each line of a kind: `len` of two bytes.
+@derive(Copy)
+priv struct Sign { first: u8, second: u8, len: u64 }
+
+priv fn Mark.sign(m: Mark) -> Sign {
+    let lead: [u8] = m.lead
+    Sign { first: lead[0], second: lead[lead.len - 1], len: lead.len }
+}
+
+/// Output with room behind it, for lines that are copied without a look at how long they are. The first
+/// `to` bytes of `room` are text.
+priv struct Sheet {
+    room: std.bytes.Bytes
+    to: u64
+    /// Whether nothing is written before the end.
+    held: bool
+    /// Room for the ends of lines.
+    ends: Vec<u32>
+}
+
+/// A sheet that goes on where `out` is. It expects about `size` bytes.
+priv fn Sheet.open(mut out: Out, size: u64) -> Sheet {
+    let room = std.mem.replace(mut out.buf, std.bytes.Bytes.new())
+    let to = room.len()
+    room.resize(to + std.num.min(size, SHEET_BYTES) + SHEET_SLACK, 0)
+    Sheet { room: move room, to, held: out.held || out.paged, ends: [] }
+}
+
+/// Gives the text back.
+priv fn Sheet.close(move s: Sheet, mut out: Out) {
+    let Sheet { room, to, .. } = move s
+    room.truncate(to)
+    out.buf = move room
+}
+
+/// Makes room for `n` more bytes.
+@inline
+priv fn Sheet.ask(mut s: Sheet, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.to + n + SHEET_SLACK > s.room.len() { s.turn(n)? }
+}
+
+@inline(never)
+priv fn Sheet.turn(mut s: Sheet, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !s.held {
+        std.sys.Stdio.write_out(s.room.view_of()[..s.to])?
+        s.to = 0
+    }
+    let least = s.to + n + SHEET_SLACK
+    if least > s.room.len() { s.room.resize(std.num.max(least, 2 * s.room.len()), 0) }
+}
+
+/// Copies the lines of `d` that end at `ends`, counted from `base`, to `room[to..]` and gives the end of the copy.
+@overflow(wrap)
+priv fn copy_ended(mut room: [u8], to: u64, d: [u8], base: u64, ends: [u32], sign: Sign) -> u64 {
+    let (at, put) = (base, to)
+    for i in 0..ends.len {
+        let end = base + ends[i].to_u64()
+        let len = end - at
+        if at + 64 > d.len || put + 66 > room.len { break }
+        room[put] = sign.first
+        room[put + 1] = sign.second
+        put += sign.len
+        copy_64(mut room, put, d, at)
+        if len > 64 { copy_rest(mut room, put, d, at, len) }
+        put += len
+        at = end
+    }
+    put
+}
+
+/// Copies 64 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn copy_64(mut room: [u8], to: u64, d: [u8], at: u64) {
+    std.simd.u8x32.store(std.simd.u8x32.load(d, at), mut room, to)
+    std.simd.u8x32.store(std.simd.u8x32.load(d, at + 32), mut room, to + 32)
+}
+
+/// Copies what `copy_64` leaves of `len` bytes, the last of them again and again.
+@inline(never)
+@overflow(wrap)
+priv fn copy_rest(mut room: [u8], to: u64, d: [u8], at: u64, len: u64) {
+    let i: u64 = 64
+    while i + 64 < len {
+        copy_64(mut room, to + i, d, at + i)
+        i += 64
+    }
+    copy_64(mut room, to + len - 64, d, at + len - 64)
+}
+
+/// `copy_ended` for a few lines in `d[from..end]` whose ends are not known. It stops before a line that is
+/// longer than 64 bytes or near the end of `d`, and gives its place too.
+@overflow(wrap)
+priv fn copy_short(mut room: [u8], to: u64, d: [u8], from: u64, end: u64, sign: Sign) -> (u64, u64) {
+    let (at, put) = (from, to)
+    while at < end && at + 64 <= d.len && put + 66 <= room.len {
+        let v = std.simd.u8x32.load(d, at)
+        let w = std.simd.u8x32.load(d, at + 32)
+        let newline = (v == '\n').bitmask().to_u64() | ((w == '\n').bitmask().to_u64() << 32)
+        if newline == 0 { break }
+        room[put] = sign.first
+        room[put + 1] = sign.second
+        std.simd.u8x32.store(v, mut room, put + sign.len)
+        std.simd.u8x32.store(w, mut room, put + sign.len + 32)
+        let len = newline.trailing_zeros() + 1
+        put += sign.len + len
+        at += len
+    }
+    (at, put)
+}
+
+/// Adds the lines in `d[from..end]`, each behind `sign`.
+priv fn Sheet.add(mut s: Sheet, d: [u8], from: u64, end: u64, sign: Sign) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let at = from
+    while at < end {
+        if end - at <= COPY_SHORT {
+            // Lines of one byte, with two before each, take the most room.
+            s.ask(3 * COPY_SHORT)?
+            let room = s.room.slice_mut(0, s.room.len())
+            let (next, to) = copy_short(mut room, s.to, d, at, end, sign)
+            at = next
+            s.to = to
+        } else {
+            s.ask(3 * COPY_BYTES)?
+            if s.ends.len() == 0 { s.ends = Vec.filled(COPY_BYTES + 4, 0) }
+            let last = std.num.min(at + COPY_BYTES, end)
+            let ends = s.ends.view_of_mut()
+            let n = find_ends(d, at, at, last, mut ends)
+            // Not the lines that end near the end of the file.
+            while n > 0 && at + ends[n - 1].to_u64() + 64 > d.len { n -= 1 }
+            if n > 0 {
+                let room = s.room.slice_mut(0, s.room.len())
+                s.to = copy_ended(mut room, s.to, d, at, s.ends.view_of()[..n], sign)
+                at += s.ends[n - 1].to_u64()
+                continue
+            }
+        }
+        if at < end { at = s.add_line(d, at, end, sign)? }
+    }
+}
+
+/// Adds one line of any length and gives the start of the next.
+@inline(never)
+priv fn Sheet.add_line(mut s: Sheet, d: [u8], at: u64, end: u64, sign: Sign) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let next = next_line(d, at, end)
+    s.ask(next - at)?
+    s.put_byte(sign.first)
+    if sign.len > 1 { s.put_byte(sign.second) }
+    s.put(d[at..next])
+    if d[next - 1] != '\n' { s.put("\n\\ No newline at end of file\n") }
+    next
+}
+
+/// Adds a few bytes that there is room for.
+priv fn Sheet.put(mut s: Sheet, text: [u8]) {
+    let room = s.room.slice_mut(s.to, s.to + text.len)
+    let _ = std.slice.copy_bytes(mut room, text)
+    s.to += text.len
+}
+
+@inline
+priv fn Sheet.put_byte(mut s: Sheet, c: u8) {
+    let room = s.room.slice_mut(s.to, s.to + 1)
+    room[0] = c
+    s.to += 1
+}
+
+priv fn Sheet.put_number(mut s: Sheet, n: u64) {
+    let digits: [u8; 20] = [0; 20]
+    let at: u64 = 20
+    let left = n
+    loop {
+        at -= 1
+        digits[at] = '0' + (left % 10).to_u8()
+        left /= 10
+        if left == 0 { break }
+    }
+    s.put(digits[at..20])
+}
+
+/// Adds the part that is in `slice` of the lines in `d[at..at + bytes]`, as `Slice.push_part` does.
+priv fn Sheet.add_part(mut s: Sheet, slice: Slice, d: [u8], at: u64, bytes: u64, before: u64, sign: Sign) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if slice.from == 0 && slice.to == std.u64.MAX { s.add(d, at, at + bytes, sign)? } else {
+        s.add(d, line_from(d, at, bytes, slice.from.saturating_sub(before)), line_from(d, at, bytes, slice.to.saturating_sub(before)), sign)?
+    }
+}
+
+/// `first,last`, or only the last line of a shorter range.
+priv fn Sheet.put_range(mut s: Sheet, line: u64, count: u64) {
+    if count > 1 {
+        s.put_number(line + 1)
+        s.put_byte(',')
+    }
+    s.put_number(line + count)
+}
+
+priv fn Sheet.add_normal(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let less = j.o.look.mark("<", true).sign()
+    let more = j.o.look.mark(">", true).sign()
+    let at = slice.at
+    for _ in 0..slice.changes {
+        let .Some(c) = at.step(j.script) else { return }
+        if slice.from == 0 {
+            s.ask(100)?
+            s.put_range(c.old_line, c.old.count)
+            s.put_byte(c.letter())
+            s.put_range(c.new_line, c.new.count)
+            s.put_byte('\n')
+        }
+        s.add_part(slice, j.a, c.old.at, c.old.bytes, 0, less)?
+        if c.old.count > 0 && c.new.count > 0 && slice.from <= c.old.bytes && c.old.bytes < slice.to {
+            s.ask(4)?
+            s.put("---\n")
+        }
+        s.add_part(slice, j.b, c.new.at, c.new.bytes, c.old.bytes, more)?
+    }
+}
+
+/// `first,count` in the unified format.
+priv fn Sheet.put_unified_range(mut s: Sheet, first: u64, count: u64) {
+    s.put_number(if count == 0 { first } else { first + 1 })
+    if count != 1 {
+        s.put_byte(',')
+        s.put_number(count)
+    }
+}
+
+priv fn Sheet.add_unified(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let same = j.o.look.blank_mark().sign()
+    let minus = j.o.look.mark("-", false).sign()
+    let plus = j.o.look.mark("+", false).sign()
+    let at = slice.at
+    for _ in 0..slice.changes {
+        let before = at
+        let .Some(c) = at.step(j.script) else { return }
+        let from = before.end
+        if j.starts_hunk(before, c) {
+            from = c.old.at
+            if slice.from == 0 {
+                let h = hunk_start(j, before, c, at)
+                s.ask(120)?
+                s.put("@@ -")
+                s.put_unified_range(h.old_line, h.old_lines)
+                s.put(" +")
+                s.put_unified_range(h.new_line, h.new_lines)
+                s.put(" @@\n")
+                s.add(j.a, h.from, c.old.at, same)?
+            }
+        }
+        let gap = c.old.at - from
+        s.add_part(slice, j.a, from, gap, 0, same)?
+        s.add_part(slice, j.a, c.old.at, c.old.bytes, gap, minus)?
+        s.add_part(slice, j.b, c.new.at, c.new.bytes, gap + c.old.bytes, plus)?
+        if slice.to < std.u64.MAX { continue }
+        let ahead = at
+        if ahead.step(j.script) is .Some(next) { if !j.starts_hunk(at, next) { continue } }
+        let (_, end) = lines_after(j, c)
+        s.add(j.a, at.end, end, same)?
+    }
+}
+
+/// Whether every line of the output is one of the files behind a mark.
+pub fn Job.is_plain(j: Job, out: Out) -> bool {
+    !out.color && !j.o.skips.any() && !j.o.look.expand_tabs && !j.o.look.bare_blank
+}
+
+/// `write_unified_slice` and `write_normal_slice` for lines that show as they are, without color.
+pub fn write_plain_slice(j: Job, shape: Shape, slice: Slice, size: u64, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = Sheet.open(mut out, size)
+    let written = try {
+        match shape {
+            .Lines => s.add_normal(j, slice)?,
+            .Hunks => s.add_unified(j, slice)?,
+        }
+    }
+    s.close(mut out)
+    written?
+}

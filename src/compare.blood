@@ -21,19 +21,20 @@ pub struct Search {
 
 /// Finds the lines to delete from `a` and add from `b` to turn one into the other.
 pub fn compare(a: [u8], b: [u8], how: Search) -> Script needs { std.tasks.Tasks, std.os.Libc } {
-    let looks = std.num.min(a.len, b.len) / 16 >= how.every
-    let every = how.every * std.num.max(std.num.min(a.len / how.every / 128, 4), 1)
-    let knots = if looks { find_knots(a, b, every, how.files) } else { Knots.none() }
+    // One task looks for knots only once it needs a window.
+    let shared = std.tasks.Tasks.width() > 1
+    if !shared && a.len == b.len && std.bytes.eq(a, b) { return Script.new() }
+    let knots = if shared { how.knots_of(a, b) } else { Knots.none() }
     let head = Texts { a, b, a_end: a.len, b_end: b.len, knots }.match_from(0, 0)
     if head.bytes == a.len && head.bytes == b.len { return Script.new() }
     let known = knots.tail(a.len, b.len, head.bytes)
     let tail = known + match_tail(a[0..a.len - known], head.bytes, b[0..b.len - known], head.bytes)
-    // Files without knots have little in common for long, so a small window would settle nothing.
-    let first_window = if looks && knots.list.len() == 0 { how.window * GROWTH } else { how.window }
     let inner = knots.cut(a.len - tail, b.len - tail, head.bytes, how.window / 2)
     let t = Texts { a, b, a_end: a.len - tail, b_end: b.len - tail, knots: inner }
     let from = Place { x: head.bytes, y: head.bytes, unchanged: head.lines }
-    let script = if how.method is .Myers { search_nearby(t, Search { window: first_window, ..how }, from) } else { search_everything(t, how.method, from) }
+    let script = if !(how.method is .Myers) { search_everything(t, how.method, from) }
+        else if shared { search_nearby(t, how.with_window(a, b, inner), from) }
+        else { search_alone(t, how, from) }
     let lo = head.bytes
     let a_hi = t.a_end
     let b_hi = t.b_end
@@ -46,6 +47,20 @@ pub fn compare(a: [u8], b: [u8], how: Search) -> Script needs { std.tasks.Tasks,
     slide(a, mut script.old, script.new, lo, a_hi)
     slide(b, mut script.new, script.old, lo, b_hi)
     script
+}
+
+/// Whether both files are long enough to look for knots.
+priv fn Search.looks(how: Search, a: [u8], b: [u8]) -> bool { std.num.min(a.len, b.len) / 16 >= how.every }
+
+priv fn Search.knots_of(how: Search, a: [u8], b: [u8]) -> Knots needs { std.tasks.Tasks, std.os.Libc } {
+    if !how.looks(a, b) { return Knots.none() }
+    find_knots(a, b, how.every * std.num.max(std.num.min(a.len / how.every / 128, 4), 1), how.files)
+}
+
+/// `how` with the first window that suits two files with these knots. Files without any have little in common
+/// for long, so a small window would settle nothing.
+priv fn Search.with_window(how: Search, a: [u8], b: [u8], knots: Knots) -> Search {
+    if how.looks(a, b) && !knots.any { Search { window: how.window * GROWTH, ..how } } else { how }
 }
 
 /// `compare` for lines that may differ within `rules` and still be equal. Every change then names its
@@ -113,14 +128,14 @@ priv fn search_nearby(t: Texts, how: Search, start: Place) -> Script needs { std
     let hand = Hand.new(true)
     let leg = Leg { script: Script.new(), end: start }
     if goals.len == 0 {
-        hand.search_to(t, how, mut leg, std.u64.MAX)
+        let _ = hand.search_to(t, how, mut leg, std.u64.MAX, false, false)
         return leg.script
     }
     let order = [i for i in 0..goals.len + 1]
     let legs = std.tasks.par_map_dynamic(order, 1, { i =>
         let one = Leg { script: Script.new(), end: if i == 0 { Place { x: start.x, y: start.y, unchanged: 0 } } else { goals[i - 1] } }
         let own = Hand.new(false)
-        own.search_to(t, how, mut one, if i < goals.len { goals[i].x } else { std.u64.MAX })
+        let _ = own.search_to(t, how, mut one, if i < goals.len { goals[i].x } else { std.u64.MAX }, false, false)
         one
     })
     let all = Script.new()
@@ -135,12 +150,24 @@ priv fn search_nearby(t: Texts, how: Search, start: Place) -> Script needs { std
             while n < goals.len && goals[n].x < at.x { n += 1 }
             if n < goals.len && goals[n].x == at.x && goals[n].y == at.y { break }
             let one = Leg { script: Script.new(), end: at }
-            hand.search_to(t, how, mut one, at.x + 1)
+            let _ = hand.search_to(t, how, mut one, at.x + 1, false, false)
             all.append(one.script, 0)
             at = one.end
         }
         n += 1
     }
+}
+
+/// `search_nearby` with one task. Files with few changes need no knots, so it looks for them only once a window
+/// is needed. The result is the same as with several tasks.
+priv fn search_alone(t: Texts, how: Search, start: Place) -> Script needs { std.tasks.Tasks, std.os.Libc } {
+    let hand = Hand.new(true)
+    let leg = Leg { script: Script.new(), end: start }
+    if hand.search_to(t, how, mut leg, std.u64.MAX, true, false) {
+        let knots = how.knots_of(t.a, t.b).cut(t.a_end, t.b_end, start.x, how.window / 2)
+        let _ = hand.search_to(Texts { knots, ..t }, how.with_window(t.a, t.b, knots), mut leg, std.u64.MAX, false, true)
+    }
+    leg.script
 }
 
 /// Room for a search, used again and again.
@@ -149,15 +176,21 @@ priv struct Hand { trail: Trail, window: Window }
 /// `alone` says that no other task searches at the same time.
 priv fn Hand.new(alone: bool) -> Hand { Hand { trail: Trail.new(), window: Window.new(alone) } }
 
-/// Goes on until the old file is settled as far as `stop`, or to the end.
-priv fn Hand.search_to(mut h: Hand, t: Texts, how: Search, mut leg: Leg, stop: u64) needs { std.tasks.Tasks } {
+/// Goes on until the old file is settled as far as `stop`, or to the end. If `asks` is set, it stops where the
+/// first window of hashed lines is needed and says so. With `at_window` it starts at such a place.
+priv fn Hand.search_to(mut h: Hand, t: Texts, how: Search, mut leg: Leg, stop: u64, asks: bool, at_window: bool) -> bool needs { std.tasks.Tasks } {
+    let skip = at_window
     while leg.end.x < stop && (leg.end.x < t.a_end || leg.end.y < t.b_end) {
         let from = leg.end
-        let left = t.a_end - from.x + t.b_end - from.y
-        let budget = std.num.min(8192, 64 + left / 32)
-        let found = search_direct(t, mut h.trail, mut leg.script, mut leg.end, budget, true)
-        if found is .End { return }
-        if found is .Anchor { continue }
+        if !skip {
+            let left = t.a_end - from.x + t.b_end - from.y
+            let budget = std.num.min(8192, 64 + left / 32)
+            let found = search_direct(t, mut h.trail, mut leg.script, mut leg.end, budget, true)
+            if found is .End { return false }
+            if found is .Anchor { continue }
+            if asks { return true }
+        }
+        skip = false
         let goal = t.knots.goal_after(from.x + how.window / 8, from.y)
         if !(goal is .Some(g) && search_window(t, mut h.window, mut leg.script, mut leg.end, g.x, g.y, false, how.method, false)) {
             let size = how.window
@@ -172,6 +205,7 @@ priv fn Hand.search_to(mut h: Hand, t: Texts, how: Search, mut leg: Leg, stop: u
         leg.end.y += m.bytes
         leg.end.unchanged += m.lines
     }
+    false
 }
 
 /// Compares all lines at once, so that no choice depends on where a window ended.

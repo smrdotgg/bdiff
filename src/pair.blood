@@ -247,8 +247,9 @@ pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> O
         push_verdict(mut out, o, "Files ", a, b, " differ\n")
         return .Some(DIFFERENT)
     }
-    // Equal files are done sooner without a map.
-    let equal_large = !same && !shows_all && exact && !(o.format is .Ed || o.format is .ForwardEd)
+    let alone = std.tasks.Tasks.width() == 1
+    // Several tasks are done with equal files sooner without a map.
+    let equal_large = !same && !shows_all && exact && (!alone || o.brief) && !(o.format is .Ed || o.format is .ForwardEd)
         && a.info is .Some(x) && b.info is .Some(y) && x.kind is std.sys.FileKind.File && y.kind is std.sys.FileKind.File
         && x.len == y.len && x.len >= SHARED_FROM && equal_files(a, b, x.len)
     let status = SAME
@@ -271,9 +272,13 @@ pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> O
                 push_verdict(mut out, o, if o.brief { "Files " } else { "Binary files " }, a, b, " differ\n")
             }
         } else {
+            if alone {
+                old.make_ready()
+                new.make_ready()
+            }
             let x_made = if o.strip_cr { without_cr(x) } else { std.bytes.Bytes.new() }
             let y_made = if o.strip_cr { without_cr(y) } else { std.bytes.Bytes.new() }
-            let pair = Pair { a, b, a_info, b_info, nested, files: if o.strip_cr { .None } else { files_behind(old, new) } }
+            let pair = Pair { a, b, a_info, b_info, nested, files: if o.strip_cr || alone { .None } else { files_behind(old, new) } }
             let .Some(found) = diff_texts(o, pair, made_or(x_made, x), made_or(y_made, y), mut out)? else { return .None }
             status = found
         }

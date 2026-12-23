@@ -16,6 +16,69 @@ priv fn low_bits(n: u32) -> u32 {
     if n >= 32 { 0xffff_ffff } else { (1u32 << n) - 1 }
 }
 
+/// A one in each byte where `m` holds.
+@inline(always)
+priv fn ones(m: simd<bool, 32>) -> simd<u8, 32> { std.simd.u8x32.select(m, std.simd.u8x32.splat(1), std.simd.u8x32.splat(0)) }
+
+/// The sum of all bytes of `v`.
+@inline(always)
+priv fn sum(v: simd<u8, 32>) -> u64 {
+    let all: [u8; 32] = v.to_array()
+    let words = 0u64
+    for i in 0..4u64 {
+        let w = std.bytes.load_u64_le(all, i * 8)
+        let pairs = (w & 0x00ff_00ff_00ff_00ff) + ((w >> 8) & 0x00ff_00ff_00ff_00ff)
+        words += pairs.wrapping_mul(0x0001_0001_0001_0001) >> 48
+    }
+    words
+}
+
+/// The place behind the last newline before `at`. There has to be one.
+@inline
+priv fn newline_before(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i >= 32 {
+        let newline = (std.simd.u8x32.load(d, i - 32) == '\n').bitmask()
+        if newline != 0 { return i - newline.leading_zeros().to_u64() }
+        i -= 32
+    }
+    while i > 0 && d[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+/// How many bytes `a[x..]` and `b[y..]` share, in steps of 128 and up to `n`. Adds the newlines in them to
+/// `lines`. No count can overflow, and Blood 0.0.19 has a check for vectors that fails on arm64 without one.
+@overflow(wrap)
+priv fn equal_blocks(a: [u8], x: u64, b: [u8], y: u64, n: u64, mut lines: u64) -> u64
+    requires x <= a.len && n <= a.len - x && y <= b.len && n <= b.len - y
+{
+    let i: u64 = 0
+    let equal = true
+    while equal && i + 128 <= n {
+        // Counts newlines in every byte of a vector, as often as the byte has room for.
+        let counts = std.simd.u8x32.splat(0)
+        let stop = i + std.num.min((n - i) / 128, 63) * 128
+        while i < stop {
+            let a0 = std.simd.u8x32.load(a, x + i)
+            let a1 = std.simd.u8x32.load(a, x + i + 32)
+            let a2 = std.simd.u8x32.load(a, x + i + 64)
+            let a3 = std.simd.u8x32.load(a, x + i + 96)
+            let d = (a0 ^ std.simd.u8x32.load(b, y + i))
+                | (a1 ^ std.simd.u8x32.load(b, y + i + 32))
+                | (a2 ^ std.simd.u8x32.load(b, y + i + 64))
+                | (a3 ^ std.simd.u8x32.load(b, y + i + 96))
+            if (d != 0u8).bitmask() != 0 {
+                equal = false
+                break
+            }
+            counts += ones(a0 == '\n') + ones(a1 == '\n') + ones(a2 == '\n') + ones(a3 == '\n')
+            i += 128
+        }
+        lines += sum(counts)
+    }
+    i
+}
+
 /// How far `a[x..x_end]` and `b[y..y_end]` agree, rounded down to whole lines. A last line
 /// without a newline counts only when both ranges end with it.
 pub fn match_lines(a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64) -> Common
@@ -24,29 +87,9 @@ pub fn match_lines(a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64) -> 
     let left_a = x_end - x
     let left_b = y_end - y
     let n = if left_a < left_b { left_a } else { left_b }
-    let i: u64 = 0
     let lines: u64 = 0
-    let last: u64 = 0
-    while i + 128 <= n {
-        let a0 = std.simd.u8x32.load(a, x + i)
-        let a1 = std.simd.u8x32.load(a, x + i + 32)
-        let a2 = std.simd.u8x32.load(a, x + i + 64)
-        let a3 = std.simd.u8x32.load(a, x + i + 96)
-        let d = (a0 ^ std.simd.u8x32.load(b, y + i))
-            | (a1 ^ std.simd.u8x32.load(b, y + i + 32))
-            | (a2 ^ std.simd.u8x32.load(b, y + i + 64))
-            | (a3 ^ std.simd.u8x32.load(b, y + i + 96))
-        if (d != 0u8).bitmask() != 0 { break }
-        let lo = (a0 == '\n').bitmask().to_u64() | ((a1 == '\n').bitmask().to_u64() << 32)
-        let hi = (a2 == '\n').bitmask().to_u64() | ((a3 == '\n').bitmask().to_u64() << 32)
-        if hi != 0 {
-            last = i + 128 - hi.leading_zeros()
-        } else if lo != 0 {
-            last = i + 64 - lo.leading_zeros()
-        }
-        lines += lo.popcount() + hi.popcount()
-        i += 128
-    }
+    let i = equal_blocks(a, x, b, y, n, mut lines)
+    let last = if lines > 0 { newline_before(a, x + i) - x } else { 0 }
     while i + 32 <= n {
         let va = std.simd.u8x32.load(a, x + i)
         let differ = (va != std.simd.u8x32.load(b, y + i)).bitmask()

@@ -5,6 +5,8 @@ priv const MAP_FROM: u64 = 262_144
 /// A zero byte this early marks a file as binary, the same span GNU diff looks at.
 priv const BINARY_SPAN: u64 = 4096
 priv const LONGEST_TARGET: u64 = 4096
+/// The longest file whose pages are made ready at once.
+priv const READY_LIMIT: u64 = 1_073_741_824
 
 /// One side of a comparison.
 pub struct Side {
@@ -69,6 +71,13 @@ pub fn Content.close(move c: Content) needs { std.os.Libc } {
     let Content { map, fd } = move c
     let _ = try map.close()
     if move fd is .Some(f) { std.os.close_quiet(move f) }
+}
+
+/// Has the pages of a mapped file ready before they are read. That takes half as long as one fault after
+/// another where the system maps them at once, as macOS does. A map of a longer file might push itself out
+/// of memory again.
+pub fn Content.make_ready(c: Content) {
+    if std.os.target() is .MacOs && c.map.len() <= READY_LIMIT { let _ = try c.map.advise(.WillNeed) }
 }
 
 /// The open files behind two texts, for reading them by offset.

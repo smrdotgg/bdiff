@@ -53,6 +53,18 @@ test "match_lines agrees with the byte loop" (seed: u64) {
     }
 }
 
+test "match_lines counts the lines of long texts" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for round in 0..12u64 {
+        // More newlines in a row than one byte can count.
+        let a = if round % 3 == 0 { Vec.filled(20_000 + r.below(500), '\n') } else { noise(mut r, 40_000, round % 2 == 0) }
+        let b = a.clone()
+        if b.len() > 0 && round % 4 != 0 { b[b.len() - 1 - r.below(std.num.min(b.len(), 9_000))] = 'z' }
+        let x = std.num.min(r.below(200), a.len())
+        assert match_lines(a, x, a.len(), b, x, b.len()) == slow_match(a, x, b, x)
+    }
+}
+
 test "line steps walk both ways" (seed: u64) {
     let r = std.rand.seeded(seed)
     for round in 0..50u64 {

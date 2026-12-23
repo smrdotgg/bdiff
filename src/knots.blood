@@ -44,9 +44,11 @@ pub struct Knots {
     /// Ends of what some of the knots share, where the files differ again. They are far enough apart for a
     /// window of hashed lines between any two.
     pub goals: Vec<Place>
+    /// Whether the whole files have any, even if this part of them has none.
+    pub any: bool
 }
 
-pub fn Knots.none() -> Knots { Knots { list: [], every: 1, first: [], goals: [] } }
+pub fn Knots.none() -> Knots { Knots { list: [], every: 1, first: [], goals: [], any: false } }
 
 /// The first place in `d[from..to]` where `probe`, which has `PROBE` bytes, starts, or `to`.
 pub fn find_bytes(d: [u8], from: u64, to: u64, probe: [u8]) -> u64
@@ -342,7 +344,8 @@ priv fn index_knots(move list: Vec<Knot>, every: u64) -> Knots {
             first.push(k.to_u32())
         }
     }
-    Knots { list: move list, every, first: move first, goals: [] }
+    let any = list.len() > 0
+    Knots { list: move list, every, first: move first, goals: [], any }
 }
 
 /// Bytes at the end that the knots show to be the same in both files after byte `from` of each.
@@ -363,6 +366,7 @@ pub fn Knots.tail(k: Knots, a_len: u64, b_len: u64, from: u64) -> u64 {
 pub fn Knots.cut(move k: Knots, a_end: u64, b_end: u64, from: u64, apart: u64) -> Knots {
     let every = k.every
     let inner = index_knots([q for q in k.list if q.x + q.shared.bytes <= a_end && q.y + q.shared.bytes <= b_end], every)
+    inner.any = k.any
     let last = Place { x: from, y: from, unchanged: 0 }
     for q in inner.list {
         let g = Place { x: q.x + q.shared.bytes, y: q.y + q.shared.bytes, unchanged: 0 }

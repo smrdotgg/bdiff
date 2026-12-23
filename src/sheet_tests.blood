@@ -114,3 +114,17 @@ test "a walk to the end of a hunk stops where single steps do" (seed: u64) {
         }
     }
 }
+
+test "a sheet writes numbers as text does" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let numbers: Vec<u64> = [0, 9, 10, 99_999_999, 100_000_000, 100_000_001, 1_000_000_000_000_007, std.u64.MAX]
+    for i in 0..600u64 { numbers.push(r.below(1 << (1 + i % 60))) }
+    let room: Vec<u8> = Vec.filled(40, 'x')
+    for n in numbers {
+        let want = std.bytes.Bytes.new()
+        want.push_u64(n)
+        let all = room.view_of_mut()
+        let end = write_number(mut all, 3, n)
+        assert room.view_of()[3..end].eq(want.view_of())
+    }
+}

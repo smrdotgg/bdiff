@@ -96,6 +96,10 @@ pub fn Walk.skip_near(mut at: Walk, script: Script, most: u64) {
     at = Walk { i, j, old_bytes: gone_bytes, new_bytes: added_bytes, old_lines: gone, new_lines: added, end, unchanged: last }
 }
 
+/// Whether no change follows.
+@inline
+pub fn Walk.is_last(at: Walk, script: Script) -> bool { at.i == script.old.len() && at.j == script.new.len() }
+
 pub fn Walk.is_at(at: Walk, other: Walk) -> bool { at.i == other.i && at.j == other.j }
 
 /// Where a walk stands at the start, before every `every` runs of the old file, and at the end.
@@ -377,13 +381,15 @@ pub fn lines_after(j: Job, at: Walk) -> (u64, u64) {
     (after, to)
 }
 
-/// What the line that starts a hunk says, and where the context before its first change starts.
+/// What the line that starts a hunk says, and the context before its first change: how many lines, and where
+/// they start.
 @derive(Copy)
 pub struct HunkStart {
     pub old_line: u64
     pub old_lines: u64
     pub new_line: u64
     pub new_lines: u64
+    pub before: u64
     pub from: u64
 }
 
@@ -393,13 +399,13 @@ pub fn hunk_start(j: Job, before: Walk, c: Change, at: Walk) -> HunkStart {
     let last = at
     last.skip_near(j.script, j.o.hunk_gap())
     let lines = std.num.min(j.o.context, c.old.unchanged - before.unchanged)
-    let from = c.old.at
-    for _ in 0..lines { from = prev_line(j.a, from, 0) }
-    let (after, _) = lines_after(j, last)
+    // Another change behind the hunk is further away than the context.
+    let after = if last.is_last(j.script) { lines_after(j, last).0 } else { j.o.context }
     let (old_line, new_line) = (c.old_line - lines, c.new_line - lines)
     HunkStart {
         old_line, old_lines: last.unchanged + last.old_lines + after - old_line,
-        new_line, new_lines: last.unchanged + last.new_lines + after - new_line, from,
+        new_line, new_lines: last.unchanged + last.new_lines + after - new_line,
+        before: lines, from: lines_before(j.a, c.old.at, lines),
     }
 }
 

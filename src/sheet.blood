@@ -16,6 +16,12 @@ priv const FETCH_CHANGES: u64 = 16
 priv const FETCH_GAP: u64 = 1024
 priv const FETCH_STEP: u64 = 128
 
+/// Changes with more bytes than this are copied like whole files.
+priv const NEAR_BYTES: u64 = 2048
+/// The most bytes in which the ends of lines are found ahead, and those to look at for each line of context.
+priv const FEED_MOST: u64 = 4096
+priv const FEED_LINE: u64 = 64
+
 /// What stands before each line of a kind: `len` of two bytes.
 @derive(Copy)
 priv struct Sign { first: u8, second: u8, len: u64 }
@@ -158,19 +164,93 @@ priv fn Sheet.add(mut s: Sheet, d: [u8], from: u64, end: u64, sign: Sign) needs 
     }
 }
 
-/// `add` for `count` lines. The end of a single one is known.
+/// Ends of lines of one file, found ahead of the copying.
+priv struct Feed {
+    ends: Vec<u32>
+    /// The place that the ends count from, how many there are, and how many of them are used.
+    base: u64
+    count: u64
+    used: u64
+    /// Where the first line behind the used ones starts, and the unchanged lines before that place.
+    at: u64
+    unchanged: u64
+    /// Bytes looked at in the last step.
+    span: u64
+}
+
+priv fn Feed.new() -> Feed { Feed { ends: [], base: 0, count: 0, used: 0, at: std.u64.MAX, unchanged: 0, span: 0 } }
+
+/// Has the ends of the `n` lines from `place` on ready, before which there are `unchanged` unchanged ones.
+/// Says no if they are too long, or too near to the end of `d` to copy 64 bytes from each. If they are not
+/// ready yet, it looks at `first` bytes, and at more and more while the places are close.
 @inline
-priv fn Sheet.add_counted(mut s: Sheet, d: [u8], from: u64, bytes: u64, count: u64, sign: Sign) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if count != 1 || bytes > 64 || from + 64 > d.len {
-        s.add(d, from, from + bytes, sign)?
-        return
+@overflow(wrap)
+priv fn Feed.seek(mut f: Feed, d: [u8], place: u64, unchanged: u64, n: u64, first: u64) -> bool {
+    if place != f.at {
+        // Often only unchanged lines are between this place and the last one.
+        let used = f.used + (unchanged - f.unchanged)
+        if used <= f.used || used > f.count || f.base + f.ends[used - 1].to_u64() != place {
+            let goes_on = place - f.at < FETCH_GAP
+            return f.find(d, place, if goes_on { std.num.max(first, 2 * f.span) } else { first }, n)
+        }
+        f.used = used
+        f.at = place
     }
-    s.ask(66)?
-    let room = s.room.slice_mut(s.to, s.to + 66)
-    room[0] = sign.first
-    room[1] = sign.second
-    copy_64(mut room, sign.len, d, from)
-    s.to += sign.len + bytes
+    f.used + n <= f.count || f.find(d, place, std.num.max(first, 2 * f.span), n)
+}
+
+/// Finds the ends of the lines in the next `span` bytes from `place` on, or in more if there are not `n`.
+@inline(never)
+priv fn Feed.find(mut f: Feed, d: [u8], place: u64, span: u64, n: u64) -> bool {
+    if f.ends.len() == 0 { f.ends = Vec.filled(FEED_MOST + 4, 0) }
+    f.base = place
+    f.at = place
+    f.used = 0
+    f.span = std.num.min(span, FEED_MOST)
+    loop {
+        let to = std.num.min(place + f.span, d.len)
+        let ends = f.ends.view_of_mut()
+        f.count = find_ends(d, place, place, to, mut ends)
+        if f.count >= n || to == d.len || f.span == FEED_MOST { break }
+        f.span *= 2
+    }
+    while f.count > 0 && place + f.ends[f.count - 1].to_u64() + 64 > d.len { f.count -= 1 }
+    f.count >= n
+}
+
+/// Copies the lines that end at `ends`, counted from `base`, the first of them from `at` on. `same` lines get
+/// the first sign and the others the second.
+@overflow(wrap)
+priv fn copy_fed(mut room: [u8], to: u64, d: [u8], base: u64, at: u64, ends: [u32], same: u64, first: Sign, second: Sign) -> u64 {
+    let (from, put) = (at, to)
+    for i in 0..ends.len {
+        let end = base + ends[i].to_u64()
+        let len = end - from
+        if from + 64 > d.len || put + 66 > room.len { break }
+        let sign = if i < same { first } else { second }
+        room[put] = sign.first
+        room[put + 1] = sign.second
+        put += sign.len
+        copy_64(mut room, put, d, from)
+        if len > 64 { copy_rest(mut room, put, d, from, len) }
+        put += len
+        from = end
+    }
+    put
+}
+
+/// Adds the `n` lines in `d[from..end]`, `same` of them behind the sign `first` and the others behind `second`.
+/// There are `unchanged` unchanged lines before them. The `more` bytes behind them are likely to be next.
+@inline
+priv fn Sheet.add_near(mut s: Sheet, mut f: Feed, d: [u8], from: u64, end: u64, unchanged: u64, n: u64, same: u64, first: Sign, second: Sign, more: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if end - from > NEAR_BYTES || !f.seek(d, from, unchanged, n, end - from + more) { return false }
+    s.ask(end - from + 2 * n)?
+    let room = s.room.slice_mut(0, s.room.len())
+    s.to = copy_fed(mut room, s.to, d, f.base, from, f.ends.view_of()[f.used..f.used + n], same, first, second)
+    f.used += n
+    f.at = end
+    f.unchanged = unchanged + same
+    true
 }
 
 /// Adds one line of any length and gives the start of the next.
@@ -199,25 +279,42 @@ priv fn Sheet.put_byte(mut s: Sheet, c: u8) {
     s.to += 1
 }
 
-priv fn Sheet.put_number(mut s: Sheet, n: u64) {
-    let digits: [u8; 20] = [0; 20]
-    let at: u64 = 20
-    let left = n
-    loop {
-        at -= 1
-        digits[at] = '0' + (left % 10).to_u8()
-        left /= 10
-        if left == 0 { break }
-    }
-    s.put(digits[at..20])
+/// The eight decimal digits of `n` as text, the first of them in the lowest byte.
+@inline(always)
+@overflow(wrap)
+priv fn eight_digits(n: u64) -> u64 {
+    // Halves, then quarters, then digits, all at the same time.
+    let v = n / 10_000 | n % 10_000 << 32
+    let hundreds = v * 10_486 >> 20 & 0x0000_007f_0000_007f
+    let pairs = hundreds | v - hundreds * 100 << 16
+    let tens = pairs * 103 >> 10 & 0x000f_000f_000f_000f
+    tens | pairs - tens * 10 << 8
 }
 
-/// Adds the part that is in `slice` of the `count` lines in `d[at..at + bytes]`, as `Slice.push_part` does.
+/// Writes the digits of `n` to `room[to..]` and gives their end. It may write up to seven bytes more.
+@overflow(wrap)
+priv fn write_number(mut room: [u8], to: u64, n: u64) -> u64
+    requires to + 27 <= room.len
+{
+    let put = to
+    if n >= 100_000_000 { put = write_number(mut room, to, n / 100_000_000) }
+    let digits = eight_digits(n % 100_000_000)
+    // Zeros in front only belong to a number that goes on.
+    let skipped = if n >= 100_000_000 { 0 } else { (digits | 1u64 << 56).trailing_zeros() / 8 }
+    let text = (digits | 0x3030_3030_3030_3030) >> (8 * skipped)
+    for i in 0..8 { room[put + i] = (text >> (8 * i)).to_u8() }
+    put + 8 - skipped
+}
+
 @inline
-priv fn Sheet.add_part(mut s: Sheet, slice: Slice, d: [u8], at: u64, bytes: u64, count: u64, before: u64, sign: Sign) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if slice.from == 0 && slice.to == std.u64.MAX { s.add_counted(d, at, bytes, count, sign)? } else {
-        s.add(d, line_from(d, at, bytes, slice.from.saturating_sub(before)), line_from(d, at, bytes, slice.to.saturating_sub(before)), sign)?
-    }
+priv fn Sheet.put_number(mut s: Sheet, n: u64) {
+    let room = s.room.slice_mut(0, s.room.len())
+    s.to = write_number(mut room, s.to, n)
+}
+
+/// Adds the part that is in `slice` of the lines in `d[at..at + bytes]`, as `Slice.push_part` does.
+priv fn Sheet.add_part(mut s: Sheet, slice: Slice, d: [u8], at: u64, bytes: u64, before: u64, sign: Sign) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    s.add(d, line_from(d, at, bytes, slice.from.saturating_sub(before)), line_from(d, at, bytes, slice.to.saturating_sub(before)), sign)?
 }
 
 /// `first,last`, or only the last line of a shorter range.
@@ -242,12 +339,12 @@ priv fn Sheet.add_normal(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.Std
             s.put_range(c.new_line, c.new.count)
             s.put_byte('\n')
         }
-        s.add_part(slice, j.a, c.old.at, c.old.bytes, c.old.count, 0, less)?
+        s.add_part(slice, j.a, c.old.at, c.old.bytes, 0, less)?
         if c.old.count > 0 && c.new.count > 0 && slice.from <= c.old.bytes && c.old.bytes < slice.to {
             s.ask(4)?
             s.put("---\n")
         }
-        s.add_part(slice, j.b, c.new.at, c.new.bytes, c.new.count, c.old.bytes, more)?
+        s.add_part(slice, j.b, c.new.at, c.new.bytes, c.old.bytes, more)?
     }
 }
 
@@ -260,10 +357,22 @@ priv fn Sheet.put_unified_range(mut s: Sheet, first: u64, count: u64) {
     }
 }
 
+/// `@@ -1,3 +1,4 @@`
+priv fn Sheet.put_hunk_start(mut s: Sheet, h: HunkStart) {
+    s.put("@@ -")
+    s.put_unified_range(h.old_line, h.old_lines)
+    s.put(" +")
+    s.put_unified_range(h.new_line, h.new_lines)
+    s.put(" @@\n")
+}
+
 priv fn Sheet.add_unified(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if slice.from > 0 || slice.to < std.u64.MAX { return s.add_unified_part(j, slice)? }
     let same = j.o.look.blank_mark().sign()
     let minus = j.o.look.mark("-", false).sign()
     let plus = j.o.look.mark("+", false).sign()
+    let (old, new) = (Feed.new(), Feed.new())
+    let near = FEED_LINE * std.num.min(j.o.context, COPY_SHORT)
     let before = slice.at
     let at = before
     let ahead = at.step(j.script)
@@ -274,28 +383,60 @@ priv fn Sheet.add_unified(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.St
         ahead = at.step(j.script)
         let (from, between) = (before.end, c.old.unchanged - before.unchanged)
         if j.starts_hunk(before, c) {
+            let h = hunk_start(j, before, c, behind)
+            s.ask(120)?
+            s.put_hunk_start(h)
+            from = h.from
+            between = h.before
+        }
+        // Unchanged lines and those that are gone follow each other in the old file.
+        if !s.add_near(mut old, j.a, from, behind.end, c.old.unchanged - between, between + c.old.count, between, same, minus, near)? {
+            s.add(j.a, from, c.old.at, same)?
+            s.add(j.a, c.old.at, behind.end, minus)?
+        }
+        if c.new.count > 0 && !s.add_near(mut new, j.b, c.new.at, c.new.at + c.new.bytes, c.new.unchanged, c.new.count, 0, same, plus, 0)? {
+            s.add(j.b, c.new.at, c.new.at + c.new.bytes, plus)?
+        }
+        before = behind
+        if ahead is .Some(next) { if !j.starts_hunk(behind, next) { continue } }
+        let after = j.o.context
+        if ahead is .Some(_) && after <= COPY_SHORT && old.seek(j.a, behind.end, behind.unchanged, after, near) {
+            let end = if after == 0 { behind.end } else { old.base + old.ends[old.used + after - 1].to_u64() }
+            if s.add_near(mut old, j.a, behind.end, end, behind.unchanged, after, after, same, same, 0)? { continue }
+        }
+        let (_, end) = lines_after(j, behind)
+        s.add(j.a, behind.end, end, same)?
+    }
+}
+
+/// `add_unified` for a part of one change.
+priv fn Sheet.add_unified_part(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let same = j.o.look.blank_mark().sign()
+    let minus = j.o.look.mark("-", false).sign()
+    let plus = j.o.look.mark("+", false).sign()
+    let at = slice.at
+    for _ in 0..slice.changes {
+        let before = at
+        let .Some(c) = at.step(j.script) else { return }
+        let from = before.end
+        if j.starts_hunk(before, c) {
             from = c.old.at
-            between = 0
             if slice.from == 0 {
-                let h = hunk_start(j, before, c, behind)
+                let h = hunk_start(j, before, c, at)
                 s.ask(120)?
-                s.put("@@ -")
-                s.put_unified_range(h.old_line, h.old_lines)
-                s.put(" +")
-                s.put_unified_range(h.new_line, h.new_lines)
-                s.put(" @@\n")
+                s.put_hunk_start(h)
                 s.add(j.a, h.from, c.old.at, same)?
             }
         }
         let gap = c.old.at - from
-        s.add_part(slice, j.a, from, gap, between, 0, same)?
-        s.add_part(slice, j.a, c.old.at, c.old.bytes, c.old.count, gap, minus)?
-        s.add_part(slice, j.b, c.new.at, c.new.bytes, c.new.count, gap + c.old.bytes, plus)?
-        before = behind
+        s.add_part(slice, j.a, from, gap, 0, same)?
+        s.add_part(slice, j.a, c.old.at, c.old.bytes, gap, minus)?
+        s.add_part(slice, j.b, c.new.at, c.new.bytes, gap + c.old.bytes, plus)?
         if slice.to < std.u64.MAX { continue }
-        if ahead is .Some(next) { if !j.starts_hunk(behind, next) { continue } }
-        let (_, end) = lines_after(j, behind)
-        s.add(j.a, behind.end, end, same)?
+        let ahead = at
+        if ahead.step(j.script) is .Some(next) { if !j.starts_hunk(at, next) { continue } }
+        let (_, end) = lines_after(j, at)
+        s.add(j.a, at.end, end, same)?
     }
 }
 

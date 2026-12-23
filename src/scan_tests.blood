@@ -129,3 +129,16 @@ test "lines of one text that differ early are not equal" (seed: u64) {
     }
     assert early > 1000 && late < early
 }
+
+test "lines before a place are those of single steps" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for round in 0..200u64 {
+        let d = noise(mut r, r.below(700), round % 2 == 0)
+        let at = if d.len() == 0 { 0 } else { next_line(d, r.below(d.len()), d.len()) }
+        let from = at
+        for n in 0..8u64 {
+            assert lines_before(d, at, n) == from
+            if from > 0 { from = prev_line(d, from, 0) }
+        }
+    }
+}

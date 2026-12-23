@@ -232,3 +232,32 @@ pub fn skip_lines(d: [u8], at: u64, count: u64) -> u64
     }
     i
 }
+
+/// The start of the `n` lines before `at`, or of the text if it has fewer. `at` is a line start.
+@overflow(wrap)
+pub fn lines_before(d: [u8], at: u64, n: u64) -> u64
+    requires at <= d.len
+{
+    if n == 0 { return at }
+    // Newlines still to pass, with the one that ends the line before `at`, if it has one.
+    let left = if at > 0 && d[at - 1] != '\n' { n } else { n + 1 }
+    let i = at
+    while i >= 64 {
+        let newline = newlines_64(d, i - 64)
+        let count = newline.popcount()
+        if count >= left {
+            for _ in 1..left { newline &= ~(1u64 << (63 - newline.leading_zeros())) }
+            return i - newline.leading_zeros()
+        }
+        left -= count
+        i -= 64
+    }
+    while i > 0 {
+        if d[i - 1] == '\n' {
+            left -= 1
+            if left == 0 { return i }
+        }
+        i -= 1
+    }
+    0
+}

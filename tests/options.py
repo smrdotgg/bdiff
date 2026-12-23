@@ -218,7 +218,8 @@ def compare(bdiff, args, cwd, stdin, env):
     if want[0] == -1: return None  # GNU diff takes for ever with some regular expressions
     if want == got: return None
     if any(a.startswith("-") and "l" in a for a in args):  # the date at the top of a page
-        want, got = (tuple(re.sub(rb"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d ", b"", x) if isinstance(x, bytes) else x for x in r) for r in (want, got))
+        now = rb"(?m)^(\d{4}-\d\d-\d\d \d\d:\d\d|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d \d{4}) "  # GNU's pr and that of macOS
+        want, got = (tuple(re.sub(now, b"", x) if isinstance(x, bytes) else x for x in r) for r in (want, got))
         if want == got: return None
     for name, w, g in (("status", want[0], got[0]), ("output", want[1], got[1]), ("errors", want[2], got[2])):
         if w == g: continue

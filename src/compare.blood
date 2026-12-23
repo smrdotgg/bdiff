@@ -22,8 +22,8 @@ pub struct Search {
 /// Finds the lines to delete from `a` and add from `b` to turn one into the other.
 pub fn compare(a: [u8], b: [u8], how: Search) -> Script needs { std.tasks.Tasks, std.os.Libc } {
     // One task looks for knots only once it needs a window, unless it reads the files on the way.
-    let shared = std.tasks.Tasks.width() > 1 || reads_pieces()
-    if !shared && a.len == b.len && std.bytes.eq(a, b) { return Script.new() }
+    let shared = !how.looks(a, b) || std.tasks.Tasks.width() > 1 || reads_pieces()
+    if !shared && maps_at_once() && a.len == b.len && std.bytes.eq(a, b) { return Script.new() }
     let knots = if shared { how.knots_of(a, b) } else { Knots.none() }
     let head = Texts { a, b, a_end: a.len, b_end: b.len, knots }.match_from(0, 0)
     if head.bytes == a.len && head.bytes == b.len { return Script.new() }

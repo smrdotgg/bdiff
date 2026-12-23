@@ -73,12 +73,15 @@ pub fn Content.close(move c: Content) needs { std.os.Libc } {
     if move fd is .Some(f) { std.os.close_quiet(move f) }
 }
 
-/// Has the pages of a mapped file ready before they are read. That takes half as long as one fault after
-/// another where the system maps them at once, as macOS does. A map of a longer file might push itself out
-/// of memory again.
+/// Whether the system maps all pages of a file at once if it is asked to, which takes half as long as one fault
+/// after another.
+pub fn maps_at_once() -> bool { std.os.target() is .MacOs }
+
+/// Has the pages of a mapped file ready before they are read. A map of a longer file might push itself out of
+/// memory again.
 pub fn Content.make_ready(c: Content) {
     let n = c.map.len()
-    if std.os.target() is .MacOs && n >= MAP_FROM && n <= READY_LIMIT { let _ = try c.map.advise(.WillNeed) }
+    if maps_at_once() && n >= MAP_FROM && n <= READY_LIMIT { let _ = try c.map.advise(.WillNeed) }
 }
 
 /// Whether one task, too, reads long equal parts of files piece by piece instead of from a map, because copying
@@ -186,12 +189,12 @@ priv const PIECE_BYTES: u64 = 262_144
 /// Files at least this large are read by several tasks to see whether they are equal.
 pub const SHARED_FROM: u64 = 1_048_576
 
-/// Whether two files of `size` bytes are equal. It reads them with several tasks and stops at the first
-/// difference. If one cannot be read, they do not count as equal.
-pub fn equal_files(a: Side, b: Side, size: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+/// Whether two files of `size` bytes are equal. It reads them with one task if that is `alone` and with several
+/// otherwise, and stops at the first difference. If one cannot be read, they do not count as equal.
+pub fn equal_files(a: Side, b: Side, size: u64, alone: bool) -> bool needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let x = try std.os.open_bytes(a.path.view_of(), std.os.O_RDONLY, 0)
     let y = try std.os.open_bytes(b.path.view_of(), std.os.O_RDONLY, 0)
-    let equal = x is .Ok(f) && y is .Ok(g) && equal_open(Files { a: f.borrow().raw_fd(), b: g.borrow().raw_fd() }, size)
+    let equal = x is .Ok(f) && y is .Ok(g) && (if alone { equal_alone(f, g, size) } else { equal_open(Files { a: f.borrow().raw_fd(), b: g.borrow().raw_fd() }, size) })
     if move x is .Ok(f) { std.os.close_quiet(move f) }
     if move y is .Ok(g) { std.os.close_quiet(move g) }
     equal
@@ -211,6 +214,60 @@ priv fn equal_open(files: Files, size: u64) -> bool needs { std.os.Libc, std.tas
         }
     })
     differ.load(.Relaxed) == 0
+}
+
+/// The least and the most bytes of each file in a trial of `equal_alone`.
+priv const TRIAL_LEAST: u64 = 262_144
+priv const TRIAL_MOST: u64 = 1_048_576
+
+/// How one task compares files: it copies pieces of them, or it maps them and goes through one page after another
+/// or through several at the same time.
+@derive(Copy)
+priv enum Way { Copy, Pages, ManyPages }
+
+/// `equal_open` for one task. Which way is the fastest depends on the processor, by up to 40%, and on how the
+/// system holds the files. So it tries each one on the first bytes.
+priv fn equal_alone(f: std.os.Fd, g: std.os.Fd, size: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let files = Files { a: f.borrow().raw_fd(), b: g.borrow().raw_fd() }
+    let (p, q) = (std.bytes.Bytes.zeroed(PIECE_BYTES), std.bytes.Bytes.zeroed(PIECE_BYTES))
+    if !equal_piece(files, mut p, mut q, 0, std.num.min(size, FIRST_LOOK)) { return false }
+    let x = try f.borrow().mmap_ro_fd(size)
+    let y = try g.borrow().mmap_ro_fd(size)
+    let equal = x is .Ok(a) && y is .Ok(b) && equal_best(files, a.view_of(), b.view_of(), mut p, mut q, std.num.min(size, FIRST_LOOK))
+    if move x is .Ok(a) { let _ = try a.close() }
+    if move y is .Ok(b) { let _ = try b.close() }
+    equal
+}
+
+/// Compares the files, which are also mapped as `a` and `b`, from `from` on.
+priv fn equal_best(files: Files, a: [u8], b: [u8], mut p: std.bytes.Bytes, mut q: std.bytes.Bytes, from: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let trial = std.num.min(std.num.max(a.len / 64, TRIAL_LEAST), TRIAL_MOST) / PAGES_BYTES * PAGES_BYTES
+    let at = from
+    let best = Way.Copy
+    let least = std.u64.MAX
+    for way in [Way.Copy, Way.Pages, Way.ManyPages] {
+        let to = std.num.min(at + trial, a.len)
+        let timer = std.time.Timer.start()
+        if !equal_by(way, files, a, b, mut p, mut q, at, to) { return false }
+        let taken = timer.elapsed_ns()
+        if taken < least {
+            least = taken
+            best = way
+        }
+        at = to
+    }
+    equal_by(best, files, a, b, mut p, mut q, at, a.len)
+}
+
+priv fn equal_by(way: Way, files: Files, a: [u8], b: [u8], mut p: std.bytes.Bytes, mut q: std.bytes.Bytes, from: u64, to: u64) -> bool needs { std.os.Libc } {
+    if !(way is .Copy) { return equal_pages(a[from..to], b[from..to], way is .ManyPages) }
+    let at = from
+    while at < to {
+        let len = std.num.min(to - at, PIECE_BYTES)
+        if !equal_piece(files, mut p, mut q, at, len) { return false }
+        at += len
+    }
+    true
 }
 
 priv fn equal_piece(files: Files, mut p: std.bytes.Bytes, mut q: std.bytes.Bytes, at: u64, len: u64) -> bool needs { std.os.Libc } {

@@ -247,11 +247,12 @@ pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> O
         push_verdict(mut out, o, "Files ", a, b, " differ\n")
         return .Some(DIFFERENT)
     }
-    let alone = std.tasks.Tasks.width() == 1 && !reads_pieces()
-    // Several tasks are done with equal files sooner without a map.
-    let equal_large = !same && !shows_all && exact && (!alone || o.brief) && !(o.format is .Ed || o.format is .ForwardEd)
+    // Asking for the number of cores takes longer than comparing small files.
+    let alone = ((a.info is .Some(x) && x.len >= SHARED_FROM) || (b.info is .Some(y) && y.len >= SHARED_FROM)) && std.tasks.Tasks.width() == 1
+    // Where the system maps files at once, one task needs no look at them before.
+    let equal_large = !same && !shows_all && exact && (!alone || !maps_at_once() || o.brief) && !(o.format is .Ed || o.format is .ForwardEd)
         && a.info is .Some(x) && b.info is .Some(y) && x.kind is std.sys.FileKind.File && y.kind is std.sys.FileKind.File
-        && x.len == y.len && x.len >= SHARED_FROM && equal_files(a, b, x.len)
+        && x.len == y.len && x.len >= SHARED_FROM && equal_files(a, b, x.len, alone && !maps_at_once())
     let status = SAME
     if (!same && !equal_large) || shows_all {
         // Changes held back have to fit in memory, and a page is made of all of them.
@@ -278,7 +279,7 @@ pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> O
             }
             let x_made = if o.strip_cr { without_cr(x) } else { std.bytes.Bytes.new() }
             let y_made = if o.strip_cr { without_cr(y) } else { std.bytes.Bytes.new() }
-            let pair = Pair { a, b, a_info, b_info, nested, files: if o.strip_cr || alone { .None } else { files_behind(old, new) } }
+            let pair = Pair { a, b, a_info, b_info, nested, files: if o.strip_cr || (alone && !reads_pieces()) { .None } else { files_behind(old, new) } }
             let .Some(found) = diff_texts(o, pair, made_or(x_made, x), made_or(y_made, y), mut out)? else { return .None }
             status = found
         }

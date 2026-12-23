@@ -84,6 +84,55 @@ priv fn equal_blocks(a: [u8], x: u64, b: [u8], y: u64, n: u64, mut lines: u64) -
     i
 }
 
+/// Bytes of the pages that `equal_pages` compares at the same time, and those of one.
+pub const PAGES_BYTES: u64 = 16_384
+priv const PAGE_BYTES: u64 = 4096
+
+/// Whether `a` and `b`, which are equally long, are equal. With `many` it goes through four pages at the same
+/// time. A processor fetches bytes ahead only as far as the page goes, so some have more of them ready then.
+pub fn equal_pages(a: [u8], b: [u8], many: bool) -> bool
+    requires a.len == b.len
+{
+    let i: u64 = 0
+    while i + PAGES_BYTES <= a.len && i + PAGES_BYTES <= b.len {
+        let (p, q) = (a[i..i + PAGES_BYTES], b[i..i + PAGES_BYTES])
+        if !(if many { equal_side_by_side(p, q) } else { equal_in_order(p, q) }) { return false }
+        i += PAGES_BYTES
+    }
+    std.bytes.eq(a[i..], b[i..])
+}
+
+/// The bits in which 64 bytes at `i` differ.
+@inline(always)
+@overflow(wrap)
+priv fn unlike_64(p: [u8], q: [u8], i: u64) -> simd<u8, 32> {
+    (std.simd.u8x32.load(p, i) ^ std.simd.u8x32.load(q, i)) | (std.simd.u8x32.load(p, i + 32) ^ std.simd.u8x32.load(q, i + 32))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn equal_in_order(p: [u8], q: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 128 <= p.len && i + 128 <= q.len {
+        if ((unlike_64(p, q, i) | unlike_64(p, q, i + 64)) != 0u8).bitmask() != 0 { return false }
+        i += 128
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn equal_side_by_side(p: [u8], q: [u8]) -> bool {
+    let i: u64 = 0
+    while i < PAGE_BYTES && i + 3 * PAGE_BYTES + 64 <= p.len && i + 3 * PAGE_BYTES + 64 <= q.len {
+        let front = unlike_64(p, q, i) | unlike_64(p, q, i + PAGE_BYTES)
+        let back = unlike_64(p, q, i + 2 * PAGE_BYTES) | unlike_64(p, q, i + 3 * PAGE_BYTES)
+        if ((front | back) != 0u8).bitmask() != 0 { return false }
+        i += 64
+    }
+    true
+}
+
 /// How far `a[x..x_end]` and `b[y..y_end]` agree, rounded down to whole lines. A last line
 /// without a newline counts only when both ranges end with it.
 pub fn match_lines(a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64) -> Common

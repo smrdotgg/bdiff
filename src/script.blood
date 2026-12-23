@@ -34,13 +34,6 @@ priv fn add_run(mut runs: Vec<Run>, r: Run) {
     runs.push(r)
 }
 
-/// Lines in `runs`.
-pub fn changed_lines(runs: Vec<Run>) -> u64 {
-    let n: u64 = 0
-    for r in runs { n += r.count }
-    n
-}
-
 /// Bytes in `runs`.
 pub fn changed_bytes(runs: Vec<Run>) -> u64 {
     let n: u64 = 0

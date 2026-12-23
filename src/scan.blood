@@ -134,19 +134,3 @@ pub fn prev_line(d: [u8], at: u64, from: u64) -> u64
     from
 }
 
-/// Newlines in `d[from..to]`.
-pub fn count_newlines(d: [u8], from: u64, to: u64) -> u64
-    requires from <= to && to <= d.len
-{
-    let i = from
-    let n: u64 = 0
-    while i + 32 <= to {
-        n += (std.simd.u8x32.load(d, i) == '\n').bitmask().popcount().to_u64()
-        i += 32
-    }
-    while i < to {
-        if d[i] == '\n' { n += 1 }
-        i += 1
-    }
-    n
-}

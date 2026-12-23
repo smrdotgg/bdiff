@@ -1,5 +1,29 @@
 namespace bdiff
 
+/// Lines in `runs`.
+priv fn changed_lines(runs: Vec<Run>) -> u64 {
+    let n: u64 = 0
+    for r in runs { n += r.count }
+    n
+}
+
+/// Newlines in `d[from..to]`.
+priv fn count_newlines(d: [u8], from: u64, to: u64) -> u64
+    requires from <= to && to <= d.len
+{
+    let i = from
+    let n: u64 = 0
+    while i + 32 <= to {
+        n += (std.simd.u8x32.load(d, i) == '\n').bitmask().popcount().to_u64()
+        i += 32
+    }
+    while i < to {
+        if d[i] == '\n' { n += 1 }
+        i += 1
+    }
+    n
+}
+
 /// Rebuilds the new file from the old one and `s`, checking each run's place on the way.
 priv fn rebuild(a: [u8], b: [u8], s: Script) -> Vec<u8> needs { std.test.Asserts } {
     let out: Vec<u8> = []

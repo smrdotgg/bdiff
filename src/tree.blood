@@ -45,11 +45,11 @@ pub fn diff_dirs(o: Options, a: Side, b: Side, mut out: Out) -> u8
                 continue
             }
             let found = match n {
-                .Ready { out: held, status } => {
+                .Ready { out: held, status: with } => {
                     out.take(held)?
-                    status
+                    with
                 },
-                .Long { a, b } => diff_reported(o, a, b, mut out)? ?? TROUBLE,
+                .Long { a: x, b: y } => diff_reported(o, x, y, mut out)? ?? TROUBLE,
                 .Pair { .. } => SAME,
             }
             status = std.num.max(status, found)
@@ -60,8 +60,8 @@ pub fn diff_dirs(o: Options, a: Side, b: Side, mut out: Out) -> u8
             let .Ok(n) = try batch.pop() else { break }
             match move v {
                 .Inside { nodes: inside } => nodes.append_move(move inside),
-                .Ready { out, status } => nodes.push(Node.Ready { out: move out, status }),
-                .TooLong => if move n is .Pair { a, b, .. } { nodes.push(Node.Long { a: move a, b: move b }) },
+                .Ready { out: held, status: found } => nodes.push(Node.Ready { out: move held, status: found }),
+                .TooLong => if move n is .Pair { a: x, b: y, .. } { nodes.push(Node.Long { a: move x, b: move y }) },
                 .Waiting => nodes.push(move n),
             }
         }

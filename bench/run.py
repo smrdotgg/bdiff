@@ -76,6 +76,11 @@ def version(path):
     return (r.stdout or r.stderr).splitlines()[0]
 
 
+def is_fastest(r, row):
+    """Runs of one binary differ by up to 3% on the runners, so anything closer is a tie."""
+    return r["wall"] <= 1.03 * min(x["wall"] for x in row.values())
+
+
 def time_text(s): return f"{s * 1000:,.1f} ms" if s < 0.1 else f"{s * 1000:,.0f} ms" if s < 1 else f"{s:.2f} s"
 
 
@@ -92,11 +97,11 @@ def markdown(info, results):
 
     def timed(r, row):
         text = time_text(r["wall"])
-        if r is min(row.values(), key=lambda x: x["wall"]): text = f"**{text}**"
+        if is_fastest(r, row): text = f"**{text}**"
         return text if r is row["bdiff"] else f"{text} ({r['wall'] / row['bdiff']['wall']:.1f}×)"
 
     table("Time", timed)
-    if sys.platform == "linux": table("Memory", lambda r, _: f"{r['own'] / MEGABYTE:,.1f} MB")
+    if all(r["own"] is not None for row in results.values() for r in row.values()): table("Memory", lambda r, _: f"{r['own'] / MEGABYTE:,.1f} MB")
     table("Changed lines", lambda r, _: f"{r['lines']:,}")
     return "\n".join(out)
 

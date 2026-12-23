@@ -1,0 +1,82 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: linux-x86_64, os: ubuntu-24.04 }
+          - { target: linux-x86_64-baseline, os: ubuntu-24.04 }
+          - { target: linux-arm64, os: ubuntu-24.04-arm }
+          - { target: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version
+        run: grep -qF "\"bdiff ${GITHUB_REF_NAME#v}\"" src/cli.blood
+      - uses: ./.github/actions/blood
+      - uses: ./.github/actions/gnu
+      - run: tools/release.sh "$TARGET" dist
+      - name: Test the binary in the archive
+        run: |
+          mkdir unpacked && tar xzf "dist/bdiff-$TARGET.tar.gz" -C unpacked
+          python3 tests/parity.py unpacked/bdiff --rounds 200
+      - name: Test the baseline build on an old processor
+        if: matrix.target == 'linux-x86_64-baseline'
+        run: |
+          sudo apt-get install -yq --no-install-recommends qemu-user
+          seq 1 5000 > a && sed 's/7$/x/; /33/d' a > b
+          qemu-x86_64 -cpu qemu64 unpacked/bdiff -u a b > patch || [ $? = 1 ]
+          patch -s -o c a patch && cmp b c
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "bdiff ${GITHUB_REF_NAME#v}" --notes-file notes.md
+
+  install:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Install as the README says
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/install.sh" | BDIFF_VERSION="$GITHUB_REF_NAME" sh
+          [ "$(~/.local/bin/bdiff --version)" = "bdiff ${GITHUB_REF_NAME#v}" ]
+          printf 'a\nb\n' > a; printf 'a\nc\n' > b
+          ~/.local/bin/bdiff -u a b || [ $? = 1 ]

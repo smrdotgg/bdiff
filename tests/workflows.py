@@ -72,7 +72,7 @@ WORKFLOWS = {
         quilt refresh -p ab --no-timestamps; cat patches/two.patch; quilt diff -P one.patch; quilt diff -c 2 --combine one.patch; quilt diff --color=always | cat -v; quilt pop -a; cmp f old; quilt push -a; quilt files; cat f; quilt refresh -U 1; quilt diff -z"""),
     "colordiff": ("colordiff", "for o in -u -c '' -y -r; do colordiff --color=yes $o old mine | cat -v; done; colordiff -ru d1 d2 | cat -v"),
     "rcs": ("ci co rcsdiff rcsmerge", """
-        cp old f; ci -q -t-text -m1 -d'2026-01-02 03:04:05' -l f; cp mine f; rcsdiff -u f; rcsdiff -c -q f | tail -n +3; rcsdiff -q -y f; ci -q -m2 -d'2026-01-03 03:04:05' -l f; sed 's/;.*author.*/;/' f,v
+        cp old f; ci -q -t-text -m1 -d'2026-01-02 03:04:05' -l f; cp -p mine f; rcsdiff -u f; rcsdiff -c -q f | tail -n +3; rcsdiff -q -y f; ci -q -m2 -d'2026-01-03 03:04:05' -l f; sed 's/;.*author.*/;/' f,v
         co -q -p1.1 f | cmp - old; co -q -p1.2 f | cmp - mine; cp yours f; rcsmerge -q -r1.1 -r1.2 -p f; rcs -q -o1.2 f; cat f,v | tail -5"""),
     "diffstat": ("diffstat", "diff -ruN d1 d2 | diffstat; diff -c old mine | diffstat -p0; diff old mine | diffstat"),
     "emacs": ("emacs", """

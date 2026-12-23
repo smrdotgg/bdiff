@@ -1,98 +1,147 @@
 namespace bdiff
 
-/// Pairs visited at the same time. Their output waits in memory until it is their turn.
-priv const BATCH_PAIRS: u64 = 512
-/// Nodes looked through to find that many pairs.
-priv const BATCH_NODES: u64 = 2048
+/// Files compared before the walk goes on. Their paths wait in memory.
+priv const BATCH_FILES: u64 = 8192
+/// Neighbours that one task compares in a row.
+priv const RUN_FILES: u64 = 32
+/// Directories listed at the same time, and how far ahead to look for them.
+priv const BATCH_DIRS: u64 = 64
+priv const LOOK_AHEAD: u64 = 1024
+/// Output that may wait for its turn. Files that come on top of that are left until theirs.
+priv const WAITING_LIMIT: u64 = 67_108_864
+/// Tasks that compare files at the same time on macOS, where opening files at once from more threads
+/// than this takes longer in all.
+priv const MACOS_TASKS: u64 = 4
 priv const LISTING_BYTES: u64 = 32_768
 
 /// A part of the walk that is not written yet.
 priv enum Node {
     /// Two entries of one name, `depth` directories below the operands.
     Pair { a: Side, b: Side, depth: u64 }
-    /// Two files whose changes are too long to hold back.
-    Long { a: Side, b: Side }
+    /// What two directories hold, last entry first.
+    Inside { nodes: Vec<Node> }
     /// Text to write, and the exit status that goes with it.
     Ready { out: Out, status: u8 }
 }
 
-/// What a visit made of a node.
-priv enum Visit {
-    /// What two directories hold, last entry first.
-    Inside { nodes: Vec<Node> }
-    Ready { out: Out, status: u8 }
-    TooLong
-    /// There was nothing to do before its turn.
-    Waiting
+priv fn Node.is_dir(n: Node) -> bool {
+    match n {
+        .Pair { a, .. } => a.is_dir(),
+        _ => false,
+    }
 }
 
 /// Compares two directories in the order of their names. Trouble with one entry is reported and
-/// does not stop the rest. Pairs are read and compared in parallel, a batch at a time.
+/// does not stop the rest. Directories are listed and files are compared in parallel.
 pub fn diff_dirs(o: Options, a: Side, b: Side, mut out: Out) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
 {
     let status = SAME
-    // The next node to write comes last.
+    // What comes next is last in here.
     let nodes: Vec<Node> = [Node.Pair { a: a.clone(), b: b.clone(), depth: 0 }]
+    let batch: Vec<Node> = []
     while nodes.len() > 0 {
-        let batch: Vec<Node> = []
-        let pairs: u64 = 0
-        while pairs < BATCH_PAIRS && batch.len() < BATCH_NODES {
-            let .Ok(n) = try nodes.pop() else { break }
-            if batch.len() > 0 || n is .Pair { .. } {
-                if n is .Pair { .. } { pairs += 1 }
-                batch.push(move n)
-                continue
-            }
-            let found = match n {
-                .Ready { out: held, status: with } => {
-                    out.take(held)?
-                    with
-                },
-                .Long { a: x, b: y } => diff_reported(o, x, y, mut out)? ?? TROUBLE,
-                .Pair { .. } => SAME,
-            }
-            status = std.num.max(status, found)
+        if nodes[nodes.len() - 1].is_dir() { list_ahead(o, mut nodes, out) }
+        let .Ok(n) = try nodes.pop() else { break }
+        match move n {
+            .Inside { nodes: inside } => nodes.append_move(move inside),
+            .Pair { a: x, b: y, depth } => batch.push(Node.Pair { a: move x, b: move y, depth }),
+            .Ready { out: held, status: found } => batch.push(Node.Ready { out: move held, status: found }),
         }
-        let visits = std.tasks.par_map_dynamic(batch, 4, { n => visit(o, n, out) })
-        loop {
-            let .Ok(v) = try visits.pop() else { break }
-            let .Ok(n) = try batch.pop() else { break }
-            match move v {
-                .Inside { nodes: inside } => nodes.append_move(move inside),
-                .Ready { out: held, status: found } => nodes.push(Node.Ready { out: move held, status: found }),
-                .TooLong => if move n is .Pair { a: x, b: y, .. } { nodes.push(Node.Long { a: move x, b: move y }) },
-                .Waiting => nodes.push(move n),
-            }
+        if batch.len() == BATCH_FILES || nodes.len() == 0 {
+            status = std.num.max(status, write_batch(o, batch, mut out)?)
+            batch.clear()
         }
     }
     status
 }
 
+/// Lists the directories that come next, all at the same time.
+priv fn list_ahead(o: Options, mut nodes: Vec<Node>, like: Out) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    let dirs: Vec<u64> = []
+    let i = nodes.len()
+    let end = if i > LOOK_AHEAD { i - LOOK_AHEAD } else { 0 }
+    while i > end && dirs.len() < BATCH_DIRS {
+        i -= 1
+        if nodes[i].is_dir() { dirs.push(i) }
+    }
+    let listed = std.tasks.par_map_dynamic(dirs, 1, { i => list_node(o, nodes[i], like) })
+    for k in 0..dirs.len() { nodes[dirs[k]] = std.mem.replace(mut listed[k], Node.Inside { nodes: [] }) }
+}
+
+/// Compares the files of a batch and writes what there is to say about them.
+priv fn write_batch(o: Options, batch: Vec<Node>, mut out: Out) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let most = if std.os.target() is .MacOs { MACOS_TASKS } else { std.u64.MAX }
+    let tasks = std.num.min(std.num.min(std.tasks.Tasks.width(), most), batch.len() / RUN_FILES + 1)
+    let like = Out.holding(out)
+    let turns = Turns.open(batch.len(), mut out)
+    std.tasks.parallel_for(tasks, { _ => visit_files(o, batch, turns, like) })
+    turns.close(mut out)?
+}
+
+/// Compares files of a batch until there are none left.
+priv fn visit_files(o: Options, batch: Vec<Node>, turns: Turns, like: Out)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks }
+{
+    loop {
+        let (from, to) = turns.claim(RUN_FILES)
+        if from == to { return }
+        for i in from..to {
+            let made = Share { out: Out.holding(like), later: true }
+            if batch[i] is .Pair { a, b, .. } {
+                if turns.waiting_bytes() < WAITING_LIMIT { made = visit_file(o, a, b, move made.out) }
+            }
+            let left = turns.give(i, move made)
+            while left is .Some(at) {
+                turns.desk.with({ mut d => d.write_node(o, batch[at]) })
+                left = turns.go_on()
+            }
+        }
+    }
+}
+
+/// Compares two files ahead of their turn, if what there is to say is short enough to wait.
+priv fn visit_file(o: Options, a: Side, b: Side, move out: Out) -> Share needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
+    let compared = try diff_reported(o, a, b, mut out)
+    match compared {
+        .Ok(.Some(status)) => Share { out: move out, status },
+        .Ok(.None) => Share { out: Out.holding(out), later: true },
+        .Err(e) => {
+            out.complain_io(e)
+            Share { out: move out, status: TROUBLE }
+        },
+    }
+}
+
+/// Writes a node whose turn it is.
+priv fn Desk.write_node(mut d: Desk, o: Options, n: Node) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
+    let written = try {
+        match n {
+            .Ready { out, status } => {
+                d.out.take(out)?
+                status
+            },
+            .Pair { a, b, .. } => diff_reported(o, a, b, mut d.out)? ?? TROUBLE,
+            .Inside { .. } => SAME,
+        }
+    }
+    match written {
+        .Ok(status) => d.status = std.num.max(d.status, status),
+        .Err(e) => d.trouble = .Some(e),
+    }
+}
+
 /// `diff_files` for entries of a directory: trouble with a file is reported here.
 priv fn diff_reported(o: Options, a: Side, b: Side, mut out: Out) -> Option<u8>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
 {
     try { diff_files(o, a, b, true, mut out)? } catch {
         e => {
             if e.path == "<stdout>" { fail e }
             out.complain_io(e)
             .Some(TROUBLE)
-        },
-    }
-}
-
-priv fn visit(o: Options, n: Node, like: Out) -> Visit needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process } {
-    let .Pair { a, b, depth } = n else { return Visit.Waiting }
-    let out = Out.holding(like)
-    if a.is_dir() { return list_pair(o, a, b, depth, move out) }
-    let compared = try diff_reported(o, a, b, mut out)
-    match compared {
-        .Ok(.Some(status)) => Visit.Ready { out: move out, status },
-        .Ok(.None) => Visit.TooLong,
-        .Err(e) => {
-            out.complain_io(e)
-            Visit.Ready { out: move out, status: TROUBLE }
         },
     }
 }
@@ -242,19 +291,21 @@ priv fn loops(s: Side, depth: u64) -> bool needs { std.sys.Fs } {
 }
 
 /// Pairs up the entries of two directories.
-priv fn list_pair(o: Options, a: Side, b: Side, depth: u64, move out: Out) -> Visit needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn list_node(o: Options, n: Node, like: Out) -> Node needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let .Pair { a, b, depth } = n else { return Node.Inside { nodes: [] } }
+    let out = Out.holding(like)
     // Side by side, equal files are shown too.
-    if same_file(a, b) && (!(o.format is .Columns) || o.skip_common) { return Visit.Ready { out: move out, status: SAME } }
+    if same_file(a, b) && (!(o.format is .Columns) || o.skip_common) { return Node.Ready { out: move out, status: SAME } }
     if depth > 0 && loops(a, depth) && loops(b, depth) {
         out.complain("${(if a.missing { b } else { a }).path.to_str_lossy()}: recursive directory loop")
-        return Visit.Ready { out: move out, status: TROUBLE }
+        return Node.Ready { out: move out, status: TROUBLE }
     }
     let x = try entries_in(a)
     let y = try entries_in(b)
     if x is .Err(e) { out.complain_io(e) }
     if y is .Err(e) { out.complain_io(e) }
-    let .Ok(old_found) = move x else { return Visit.Ready { out: move out, status: TROUBLE } }
-    let .Ok(new_found) = move y else { return Visit.Ready { out: move out, status: TROUBLE } }
+    let .Ok(old_found) = move x else { return Node.Ready { out: move out, status: TROUBLE } }
+    let .Ok(new_found) = move y else { return Node.Ready { out: move out, status: TROUBLE } }
     let old = wanted(o, move old_found, depth)
     let new = wanted(o, move new_found, depth)
     let nodes: Vec<Node> = []
@@ -272,19 +323,19 @@ priv fn list_pair(o: Options, a: Side, b: Side, depth: u64, move out: Out) -> Vi
         let p = listed(o, a, name, if i is .Some(at) { .Some(old[at].kind) } else { .None })
         let q = listed(o, b, if j is .Some(at) { new[at].name.view_of() } else { name }, if j is .Some(at) { .Some(new[at].kind) } else { .None })
         match pair_up(o, a, b, name, move p, move q, depth + 1, mut out) {
-            .Ok(n) => {
+            .Ok(found) => {
                 if out.buf.len() + out.errors.len() > 0 || status != SAME {
                     nodes.push(Node.Ready { out: std.mem.replace(mut out, Out.holding(out)), status })
                     status = SAME
                 }
-                nodes.push(move n)
+                nodes.push(move found)
             },
             .Err(found) => status = std.num.max(status, found),
         }
     }
     if out.buf.len() + out.errors.len() > 0 || status != SAME { nodes.push(Node.Ready { out: move out, status }) }
     nodes.reverse()
-    Visit.Inside { nodes: move nodes }
+    Node.Inside { nodes: move nodes }
 }
 
 priv fn push_only(mut out: Out, o: Options, dir: Side, name: [u8]) {

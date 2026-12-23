@@ -15,7 +15,7 @@ pub struct Search {
 }
 
 /// Finds the lines to delete from `a` and add from `b` to turn one into the other.
-pub fn compare(a: [u8], b: [u8], how: Search) -> Script {
+pub fn compare(a: [u8], b: [u8], how: Search) -> Script needs { std.tasks.Tasks } {
     let script = Script.new()
     let head = match_lines(a, 0, a.len, b, 0, b.len)
     if head.bytes == a.len && head.bytes == b.len { return script }
@@ -43,7 +43,7 @@ pub fn compare(a: [u8], b: [u8], how: Search) -> Script {
 
 /// `compare` for lines that may differ within `rules` and still be equal. Every change then names its
 /// place in both files.
-pub fn compare_loosely(a: [u8], b: [u8], how: Search, rules: Rules) -> Script {
+pub fn compare_loosely(a: [u8], b: [u8], how: Search, rules: Rules) -> Script needs { std.tasks.Tasks } {
     let head = match_lines(a, 0, a.len, b, 0, b.len)
     if head.bytes == a.len && head.bytes == b.len { return Script.new() }
     let tail = match_tail(a, head.bytes, b, head.bytes)
@@ -95,7 +95,7 @@ pub fn compare_loosely(a: [u8], b: [u8], how: Search, rules: Rules) -> Script {
 /// Settles the files piece by piece: straight over the bytes while they stay close, and through a
 /// window of hashed lines where they do not. Memory follows the size of the largest rewrite
 /// rather than the size of the files.
-priv fn search_nearby(t: Texts, method: Method, first_window: u64, mut script: Script, mut from: Place) {
+priv fn search_nearby(t: Texts, method: Method, first_window: u64, mut script: Script, mut from: Place) needs { std.tasks.Tasks } {
     let trail = Trail.new()
     let window = Window.new()
     loop {
@@ -117,7 +117,7 @@ priv fn search_nearby(t: Texts, method: Method, first_window: u64, mut script: S
 }
 
 /// Compares all lines at once, so that no choice depends on where a window ended.
-priv fn search_everything(t: Texts, method: Method, mut script: Script, mut from: Place) {
+priv fn search_everything(t: Texts, method: Method, mut script: Script, mut from: Place) needs { std.tasks.Tasks } {
     let window = Window.new()
     while from.x < t.a_end || from.y < t.b_end {
         let _ = search_window(t, mut window, mut script, mut from, WINDOW_LIMIT, false, method, true)

@@ -285,7 +285,7 @@ priv fn set_ifdef(mut f: Formats, name: str) fails { Misuse } {
     set_once(mut f.changed_group, "#ifndef $name\n%<#else /* $name */\n%>#endif /* $name */\n", "-D")?
 }
 
-priv fn set_long(mut o: Options, mut said: Said, name: str, value: Option<[u8]>) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse } {
+priv fn set_long(mut o: Options, mut said: Said, name: str, value: Option<[u8]>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Misuse } {
     let v = value ?? []
     match name {
         "-no-directory" => o.no_directory = true,
@@ -406,7 +406,7 @@ priv fn set_long(mut o: Options, mut said: Said, name: str, value: Option<[u8]>)
 }
 
 /// Reads the patterns of `-X`, one on each line. White space at the end of a line does not count.
-priv fn read_excluded(mut o: Options, path: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse } {
+priv fn read_excluded(mut o: Options, path: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Misuse } {
     let side = Side { path: std.path.OsPath.from_bytes(path) }
     let info: Option<std.sys.Stat> = .None
     let map = read_side(side, mut info) catch { e => fail Misuse { message: "${shown(path)}: ${e.kind.message()}", hint: false } }
@@ -444,7 +444,7 @@ priv fn long_name(letter: u8) -> Option<str> {
 }
 
 /// Reads the words after the program's name.
-pub fn parse_options(words: Vec<std.bytes.Bytes>, setting: Setting) -> Options needs { std.sys.Fs, std.sys.Stdio } fails { Misuse } {
+pub fn parse_options(words: Vec<std.bytes.Bytes>, setting: Setting) -> Options needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Misuse } {
     let o = Options { utf8: setting.utf8, old_times: setting.old_times }
     let said = Said {}
     let i: u64 = 0

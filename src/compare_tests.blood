@@ -91,7 +91,7 @@ priv fn edit_text(mut r: std.rand.Rng, d: [u8], every: u64) -> Vec<u8> {
     out.into_vec()
 }
 
-priv fn assert_rebuilds(a: [u8], b: [u8]) needs { std.test.Asserts } {
+priv fn assert_rebuilds(a: [u8], b: [u8]) needs { std.test.Asserts, std.tasks.Tasks } {
     for method in [Method.Myers, Method.Minimal, Method.Patience, Method.Histogram] {
         let s = compare(a, b, Search { method })
         assert rebuild(a, b, s).view_of().eq(b)
@@ -104,58 +104,68 @@ priv fn assert_rebuilds(a: [u8], b: [u8]) needs { std.test.Asserts } {
 }
 
 test "every script rebuilds the new file" (seed: u64) {
-    let r = std.rand.seeded(seed)
-    for round in 0..60u64 {
-        let kinds = [2u64, 6, 50, 100000][round % 4]
-        let n = r.below(if round % 6 == 0 { 3000 } else { 120 })
-        let a = random_text(mut r, n, kinds)
-        let every = 1 + r.below(60)
-        assert_rebuilds(a, edit_text(mut r, a, every))
-        assert_rebuilds(a, random_text(mut r, r.below(100), kinds))
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for round in 0..60u64 {
+            let kinds = [2u64, 6, 50, 100000][round % 4]
+            let n = r.below(if round % 6 == 0 { 3000 } else { 120 })
+            let a = random_text(mut r, n, kinds)
+            let every = 1 + r.below(60)
+            assert_rebuilds(a, edit_text(mut r, a, every))
+            assert_rebuilds(a, random_text(mut r, r.below(100), kinds))
+        }
     }
 }
 
 test "empty files and missing newlines" {
-    let texts: Vec<str> = ["", "a", "a\n", "a\n\n", "\n", "\n\n", "b\na", "b\na\n", "a\nb", "a\na\na\n", "\na", "a\n\nb\n"]
-    for a in texts { for b in texts { assert_rebuilds(a, b) } }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let texts: Vec<str> = ["", "a", "a\n", "a\n\n", "\n", "\n\n", "b\na", "b\na\n", "a\nb", "a\na\na\n", "\na", "a\n\nb\n"]
+        for a in texts { for b in texts { assert_rebuilds(a, b) } }
+    }
 }
 
 test "a change slides down to the end of its block" {
-    let a = "one\n}\ntwo\n}\n"
-    let b = "one\n}\nnew\n}\ntwo\n}\n"
-    let s = compare(a, b, Search {})
-    assert s.old.len() == 0 && s.new.len() == 1
-    assert s.new[0].unchanged == 2 && s.new[0].count == 2
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = "one\n}\ntwo\n}\n"
+        let b = "one\n}\nnew\n}\ntwo\n}\n"
+        let s = compare(a, b, Search {})
+        assert s.old.len() == 0 && s.new.len() == 1
+        assert s.new[0].unchanged == 2 && s.new[0].count == 2
+    }
 }
 
 test "Minimal is never longer than the others" (seed: u64) {
-    let r = std.rand.seeded(seed)
-    for round in 0..20u64 {
-        let a = random_text(mut r, 400, 3 + round * 5)
-        let b = edit_text(mut r, a, 2 + round)
-        let least = changed_lines(compare(a, b, Search { method: .Minimal }).new)
-        for method in [Method.Myers, Method.Patience, Method.Histogram] {
-            assert changed_lines(compare(a, b, Search { method }).new) >= least
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for round in 0..20u64 {
+            let a = random_text(mut r, 400, 3 + round * 5)
+            let b = edit_text(mut r, a, 2 + round)
+            let least = changed_lines(compare(a, b, Search { method: .Minimal }).new)
+            for method in [Method.Myers, Method.Patience, Method.Histogram] {
+                assert changed_lines(compare(a, b, Search { method }).new) >= least
+            }
         }
     }
 }
 
 test "a long insertion between repeated lines keeps the rest aligned" (seed: u64) {
-    let r = std.rand.seeded(seed)
-    let kinds = 2 + r.below(60)
-    let a = random_text(mut r, 14000, kinds)
-    let b = std.bytes.Bytes.new()
-    let known: u64 = 5000
-    let middle = next_line(a, a.len() / 3, a.len())
-    let at: u64 = 0
-    while at < a.len() {
-        if at == middle { for _ in 0..5000u64 { b.push_str("line ${1 + r.below(kinds)}\n") } }
-        let end = next_line(a, at, a.len())
-        if r.below(40) == 0 { known += 1 } else { b.push_bytes(a.view_of()[at..end]) }
-        at = end
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let kinds = 2 + r.below(60)
+        let a = random_text(mut r, 14000, kinds)
+        let b = std.bytes.Bytes.new()
+        let known: u64 = 5000
+        let middle = next_line(a, a.len() / 3, a.len())
+        let at: u64 = 0
+        while at < a.len() {
+            if at == middle { for _ in 0..5000u64 { b.push_str("line ${1 + r.below(kinds)}\n") } }
+            let end = next_line(a, at, a.len())
+            if r.below(40) == 0 { known += 1 } else { b.push_bytes(a.view_of()[at..end]) }
+            at = end
+        }
+        let s = compare(a, b.view_of(), Search {})
+        // The edits made here are one way to do it, so a good script is hardly longer.
+        assert changed_lines(s.old) + changed_lines(s.new) <= known + known / 20
+        assert rebuild(a, b.view_of(), s).view_of().eq(b.view_of())
     }
-    let s = compare(a, b.view_of(), Search {})
-    // The edits made here are one way to do it, so a good script is hardly longer.
-    assert changed_lines(s.old) + changed_lines(s.new) <= known + known / 20
-    assert rebuild(a, b.view_of(), s).view_of().eq(b.view_of())
 }

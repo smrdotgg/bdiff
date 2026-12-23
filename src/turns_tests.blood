@@ -1,0 +1,37 @@
+namespace bdiff
+
+/// Makes shares that hold their number. Every fifth is left for later.
+priv fn number_shares(t: Turns) needs { std.sys.Stdio } {
+    loop {
+        let (from, to) = t.claim(3)
+        if from == to { return }
+        for i in from..to {
+            let made = Share { out: Out.holding(Out.new(false, "")), later: i % 5 == 3, status: if i == 7 { DIFFERENT } else { SAME } }
+            // Uneven work.
+            let x = i
+            for k in 0..(i % 7) * 100 { x = std.u64.black_box(x + k) - k }
+            if !made.later { made.out.buf.push_str("$x ") }
+            let left = t.give(i, move made)
+            while left is .Some(at) {
+                t.desk.with({ mut d => d.out.buf.push_str("$at ") })
+                left = t.go_on()
+            }
+        }
+    }
+}
+
+test "shares are written in order whatever order they are made in" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let r = std.rand.seeded(seed)
+        for _ in 0..50 {
+            let count = r.below(400)
+            let out = Out.holding(Out.new(false, ""))
+            let t = Turns.open(count, mut out)
+            std.tasks.parallel_for(1 + r.below(8), { _ => number_shares(t) })
+            assert t.close(mut out)? == if count > 7 { DIFFERENT } else { SAME }
+            let want = std.bytes.Bytes.new()
+            for i in 0..count { want.push_str("$i ") }
+            assert out.buf.view_of().eq(want.view_of())
+        }
+    }
+}

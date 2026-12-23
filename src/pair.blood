@@ -51,7 +51,7 @@ priv fn push_title(o: Options, s: Side, info: Option<std.sys.Stat>, index: u64, 
 /// count, this may keep only a part, and then `equal` says how they compare.
 priv fn read_pair(a: Side, b: Side, bytes_only: bool, text: bool, mut a_info: Option<std.sys.Stat>, mut b_info: Option<std.sys.Stat>, mut equal: Option<bool>, mut out: Out)
     -> Option<(std.ReadMap, std.ReadMap)>
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
 {
     if a.path.is_dash() || b.path.is_dash() { out.stdin_spent = true }
     if (a.is_open_ended() || b.is_open_ended()) && !same_file(a, b) {
@@ -109,7 +109,7 @@ priv fn push_command(mut buf: std.bytes.Bytes, o: Options, a: Side, b: Side) {
 
 /// Writes the changes in the format asked for.
 priv fn write_changes(j: Job, a: Side, b: Side, a_info: Option<std.sys.Stat>, b_info: Option<std.sys.Stat>, mut out: Out)
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
 {
     match j.o.format {
         .Normal => write_normal(j, mut out)?,
@@ -186,7 +186,7 @@ priv fn made_or(made: std.bytes.Bytes, raw: [u8]) -> [u8] { if made.len() > 0 { 
 
 /// Compares two texts line by line, as `diff_files` does with its files.
 priv fn diff_texts(o: Options, p: Pair, x: [u8], y: [u8], mut out: Out) -> Option<u8>
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
 {
     let status = SAME
     let shows_all = o.shows_all()
@@ -234,7 +234,7 @@ priv fn diff_texts(o: Options, p: Pair, x: [u8], y: [u8], mut out: Out) -> Optio
 /// as a recursive run does. Without a status, the changes are too long to hold back, and nothing was
 /// written.
 pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> Option<u8>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
 {
     if a.kind is .Symlink || b.kind is .Symlink { return .Some(diff_links(o, a, b, mut out)?) }
     let shows_all = o.shows_all()

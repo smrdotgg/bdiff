@@ -27,7 +27,7 @@ priv fn fold16(d: [u8], i: u64, key: u64, h: u64) -> u64 {
 /// them twice, so that lines of about the same length take the same branches.
 @inline(always)
 @overflow(wrap)
-priv fn line_hash(d: [u8], at: u64, n: u64) -> u64 {
+pub fn line_hash(d: [u8], at: u64, n: u64) -> u64 {
     let h = K0 ^ n
     if n > 16 {
         let end = at + n
@@ -85,16 +85,18 @@ pub struct Table {
     priv batch: Vec<u64>
     /// Where each id occurs.
     priv seen: Vec<u8>
+    /// One more than the largest id.
+    count: u64
     pub old: Lines
     pub new: Lines
 }
 
 pub fn Table.new() -> Table {
-    Table { slots: [], bits: 0, batch: Vec.filled(BATCH, 0), seen: [], old: Lines.new(), new: Lines.new() }
+    Table { slots: [], bits: 0, batch: Vec.filled(BATCH, 0), seen: [], count: 1, old: Lines.new(), new: Lines.new() }
 }
 
 /// One more than the largest id.
-pub fn Table.ids(t: Table) -> u64 { t.seen.len() }
+pub fn Table.ids(t: Table) -> u64 { t.count }
 
 /// Forgets all lines.
 pub fn Table.clear(mut t: Table) {
@@ -159,6 +161,7 @@ pub fn Table.grow(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from
     t.make_room(old_lines + new_lines)
     name_lines(mut t.slots, t.bits, mut t.seen, mut t.batch, a, a_from, mut t.old, IN_OLD, true)
     name_lines(mut t.slots, t.bits, mut t.seen, mut t.batch, b, b_from, mut t.new, IN_NEW, !last)
+    t.count = t.seen.len()
     keep_shared(mut t.old, t.seen, IN_NEW)
     keep_shared(mut t.new, t.seen, IN_OLD)
 }

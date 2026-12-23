@@ -1,0 +1,179 @@
+namespace bdiff
+
+/// Text of the files that one share of the output shows, about.
+priv const SLICE_BYTES: u64 = 262_144
+/// What a change adds to its text, about.
+priv const CHANGE_BYTES: u64 = 64
+/// Cuts made at the same time, so that a slow reader does not leave all of the output in memory.
+priv const WAVE: u64 = 128
+
+/// Changes that can be written without the rest: `changes` of them from `at` on. Of a long change this is
+/// only the part between the bytes `from` and `to` of the lines it shows.
+@derive(Copy)
+pub struct Slice {
+    at: Walk
+    changes: u64
+    from: u64 = 0
+    to: u64 = std.u64.MAX
+}
+
+/// Writes the part that is in this slice of the lines in `d[at..at + bytes]`. `before` counts the bytes the
+/// change shows before them.
+pub fn Slice.push_part(slice: Slice, mut out: Out, o: Options, d: [u8], at: u64, bytes: u64, before: u64, mark: Mark, color: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let from = line_from(d, at, bytes, slice.from.saturating_sub(before))
+    let to = line_from(d, at, bytes, slice.to.saturating_sub(before))
+    push_lines(mut out, o, d, from, to - from, mark, color)?
+}
+
+/// The first line start at least `n` bytes after `at` in the lines `d[at..at + bytes]`, or their end.
+priv fn line_from(d: [u8], at: u64, bytes: u64, n: u64) -> u64 {
+    if n == 0 { return at }
+    if n >= bytes { return at + bytes }
+    next_line(d, at + n - 1, at + bytes)
+}
+
+/// How a slice is written.
+@derive(Copy)
+pub enum Shape { Lines, Hunks }
+
+/// Cuts a script into parts of about equal length.
+priv fn Job.slices(j: Job, shape: Shape) -> Vec<Slice> {
+    let slices: Vec<Slice> = []
+    let at = Walk {}
+    let slice = Slice { at, changes: 0 }
+    let size: u64 = 0
+    loop {
+        let before = at
+        let .Some(c) = at.step(j.script) else { break }
+        let bytes = c.old.bytes + c.new.bytes
+        if shape is .Hunks { if !j.starts_hunk(before, c) { bytes += c.old.at - before.end } }
+        if bytes >= 2 * SLICE_BYTES {
+            if slice.changes > 0 { slices.push(slice) }
+            let from: u64 = 0
+            while bytes - from >= 2 * SLICE_BYTES {
+                slices.push(Slice { at: before, changes: 1, from, to: from + SLICE_BYTES })
+                from += SLICE_BYTES
+            }
+            slices.push(Slice { at: before, changes: 1, from })
+            slice = Slice { at, changes: 0 }
+            size = 0
+            continue
+        }
+        slice.changes += 1
+        size += bytes + CHANGE_BYTES
+        if size >= SLICE_BYTES {
+            slices.push(slice)
+            slice = Slice { at, changes: 0 }
+            size = 0
+        }
+    }
+    if slice.changes > 0 { slices.push(slice) }
+    slices
+}
+
+priv fn write_slice(j: Job, shape: Shape, slice: Slice, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match shape {
+        .Lines => write_normal_slice(j, slice, mut out)?,
+        .Hunks => write_unified_slice(j, slice, mut out)?,
+    }
+}
+
+/// Writes a whole script. A long one is written by several tasks.
+pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all = Slice { at: Walk {}, changes: std.u64.MAX }
+    if out.held || j.script.old.len() + j.script.new.len() < SLICE_BYTES / CHANGE_BYTES && changed_bytes(j.script.old) + changed_bytes(j.script.new) < 2 * SLICE_BYTES {
+        write_slice(j, shape, all, mut out)?
+        return
+    }
+    let slices = j.slices(shape)
+    let tasks = std.tasks.Tasks.width()
+    if tasks == 1 || slices.len() < 3 {
+        write_slice(j, shape, all, mut out)?
+        return
+    }
+    let like = Out.holding(out)
+    let placed = can_place(out)
+    let done: u64 = 0
+    while done < slices.len() {
+        let wave = slices[done..std.num.min(done + WAVE, slices.len())]
+        if placed {
+            write_placed(std.tasks.par_map_dynamic(wave, 1, { s => make_slice(j, shape, s, like) }), mut out)?
+        } else {
+            let turns = Turns.open(wave.len, mut out)
+            std.tasks.parallel_for(std.num.min(tasks, wave.len), { _ => write_shares(j, shape, wave, turns, like) })
+            let _ = turns.close(mut out)?
+        }
+        done += wave.len
+    }
+}
+
+priv fn make_slice(j: Job, shape: Shape, slice: Slice, like: Out) -> Out needs { std.sys.Stdio } {
+    let made = Out.holding(like)
+    made.buf.reserve(SLICE_BYTES + SLICE_BYTES / 4)
+    // Nothing is written yet, so nothing can go wrong.
+    let _ = try write_slice(j, shape, slice, mut made)
+    made
+}
+
+/// Writes slices of a wave until there are none left.
+priv fn write_shares(j: Job, shape: Shape, wave: [Slice], turns: Turns, like: Out) needs { std.sys.Stdio } {
+    loop {
+        let (i, end) = turns.claim(1)
+        if i == end { return }
+        let _ = turns.give(i, Share { out: make_slice(j, shape, wave[i], like) })
+    }
+}
+
+/// Whether standard output is a file that several tasks fill sooner than one. On Linux they would wait
+/// for each other.
+priv fn can_place(out: Out) -> bool needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) || out.held || out.paged { return false }
+    let fd = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.stat_meta(fd.fstat()?).kind is std.sys.FileKind.File && std.os.Libc.fcntl(1, std.os.F_GETFL, 0)? & std.os.O_APPEND == 0 } catch { _ => false }
+}
+
+/// Writes texts one after the other to a file that `can_place`, all at the same time.
+priv fn write_placed(texts: Vec<Out>, mut out: Out) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    out.flush()?
+    // Each text with the bytes before it.
+    let places: Vec<(u64, u64)> = []
+    let total: u64 = 0
+    for i in 0..texts.len() {
+        places.push((i, total))
+        total += texts[i].buf.len()
+    }
+    if total == 0 { return }
+    let code = try { place_texts(texts, places, total)? } catch { std.os.Errno { code: why } => why }
+    if code != 0 { fail std.sys.io_of(code, "<stdout>") }
+}
+
+/// Gives what went wrong, or zero.
+priv fn place_texts(texts: Vec<Out>, places: Vec<(u64, u64)>, total: u64) -> i32 needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let fd = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move fd) }
+    // This moves the end of the output as one write would. Another program that writes to the same
+    // file goes on behind it.
+    let from = fd.lseek(total.to_i64(), std.os.SEEK_CUR)? - total
+    // The file gets its length first. Otherwise every task that goes past its end waits for the others.
+    write_at("\n", from + total - 1)?
+    let codes = std.tasks.par_map_dynamic(places, 1, { p =>
+        let (i, before) = p
+        try {
+            write_at(texts[i].buf.view_of(), from + before)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+    })
+    for c in codes { if c != 0 { return c } }
+    0
+}
+
+/// Writes to standard output at `place` in its file.
+priv fn write_at(bytes: [u8], place: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move fd) }
+    let done: u64 = 0
+    while done < bytes.len { done += fd.pwrite_non_append(bytes[done..], place + done)? }
+}

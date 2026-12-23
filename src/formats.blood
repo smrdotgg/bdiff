@@ -21,10 +21,9 @@ pub struct Change {
     pub skip: bool
 }
 
-/// Walks a script change by change.
-pub struct Changes {
-    job: view Job
-    room: Room
+/// Where a walk over the changes of a script stands.
+@derive(Copy)
+pub struct Walk {
     i: u64 = 0
     j: u64 = 0
     /// Bytes and lines the changes so far removed from the old file and added to the new one.
@@ -32,39 +31,54 @@ pub struct Changes {
     new_bytes: u64 = 0
     old_lines: u64 = 0
     new_lines: u64 = 0
+    /// Where the last change ended in the old file, and the unchanged lines before it.
+    end: u64 = 0
+    unchanged: u64 = 0
+}
+
+/// The change at the cursor. Where only one file changes, both hold the same bytes between changes,
+/// so the position in one gives the position in the other.
+pub fn Walk.step(mut at: Walk, script: Script) -> Option<Change> {
+    let old = script.old.view_of()
+    let new = script.new.view_of()
+    let has_old = at.i < old.len
+    let has_new = at.j < new.len
+    if !has_old && !has_new { return .None }
+    let use_old = has_old && (!has_new || old[at.i].unchanged <= new[at.j].unchanged)
+    let use_new = has_new && (!has_old || new[at.j].unchanged <= old[at.i].unchanged)
+    let r = if use_old { old[at.i] } else {
+        let n = new[at.j]
+        Run { unchanged: n.unchanged, count: 0, at: n.at - at.new_bytes + at.old_bytes, bytes: 0 }
+    }
+    let s = if use_new { new[at.j] } else {
+        Run { unchanged: r.unchanged, count: 0, at: r.at - at.old_bytes + at.new_bytes, bytes: 0 }
+    }
+    let found = Change { old: r, new: s, old_line: r.unchanged + at.old_lines, new_line: r.unchanged + at.new_lines, skip: false }
+    at = Walk {
+        i: if use_old { at.i + 1 } else { at.i }, j: if use_new { at.j + 1 } else { at.j },
+        old_bytes: at.old_bytes + r.bytes, new_bytes: at.new_bytes + s.bytes,
+        old_lines: at.old_lines + r.count, new_lines: at.new_lines + s.count,
+        end: r.at + r.bytes, unchanged: r.unchanged,
+    }
+    .Some(found)
+}
+
+/// Walks a script change by change.
+pub struct Changes {
+    job: view Job
+    room: Room
+    at: Walk = Walk {}
 }
 
 pub fn Job.changes(j: view Job) -> Changes { Changes { job: j, room: Room.new() } }
 
-/// The change at the cursor. Where only one file changes, both hold the same bytes between changes,
-/// so the position in one gives the position in the other.
 pub fn Changes.next(mut c: Changes) -> Option<Change> {
-    let old = c.job.script.old.view_of()
-    let new = c.job.script.new.view_of()
-    let has_old = c.i < old.len
-    let has_new = c.j < new.len
-    if !has_old && !has_new { return .None }
-    let use_old = has_old && (!has_new || old[c.i].unchanged <= new[c.j].unchanged)
-    let use_new = has_new && (!has_old || new[c.j].unchanged <= old[c.i].unchanged)
-    let r = if use_old { old[c.i] } else {
-        let n = new[c.j]
-        Run { unchanged: n.unchanged, count: 0, at: n.at - c.new_bytes + c.old_bytes, bytes: 0 }
-    }
-    let s = if use_new { new[c.j] } else {
-        Run { unchanged: r.unchanged, count: 0, at: r.at - c.old_bytes + c.new_bytes, bytes: 0 }
-    }
-    if use_old { c.i += 1 }
-    if use_new { c.j += 1 }
-    c.old_bytes += r.bytes
-    c.new_bytes += s.bytes
-    let found = Change { old: r, new: s, old_line: r.unchanged + c.old_lines, new_line: r.unchanged + c.new_lines, skip: false }
-    c.old_lines += r.count
-    c.new_lines += s.count
+    let .Some(found) = c.at.step(c.job.script) else { return .None }
     if c.job.o.skips.any() {
         let loose_end = !c.job.o.rules.keeps_end()
         let room = std.mem.replace(mut c.room, Room.new())
-        let lost = c.job.a[r.at..r.at + r.bytes]
-        let gained = c.job.b[s.at..s.at + s.bytes]
+        let lost = c.job.a[found.old.at..found.old.at + found.old.bytes]
+        let gained = c.job.b[found.new.at..found.new.at + found.new.bytes]
         found.skip = c.job.o.skips.cover(lost, loose_end, mut room)
         if found.skip { found.skip = c.job.o.skips.cover(gained, loose_end, mut room) }
         c.room = move room
@@ -92,23 +106,29 @@ priv fn push_range(mut buf: std.bytes.Bytes, line: u64, count: u64, comma: u8) {
 /// The letter of a change: added, deleted or changed.
 priv fn Change.letter(c: Change) -> u8 { if c.old.count == 0 { 'a' } else if c.new.count == 0 { 'd' } else { 'c' } }
 
-pub fn write_normal(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Writes the changes of a slice in the normal format.
+pub fn write_normal_slice(j: Job, slice: Slice, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let less = j.o.look.mark("<", true)
     let more = j.o.look.mark(">", true)
-    let changes = j.changes()
-    while changes.next() is .Some(c) {
+    let changes = Changes { job: j, room: Room.new(), at: slice.at }
+    for _ in 0..slice.changes {
+        let .Some(c) = changes.next() else { return }
         if c.skip { continue }
-        if out.color { out.buf.push_str(j.o.colors.place) }
-        push_range(mut out.buf, c.old_line, c.old.count, ',')
-        out.buf.push_byte(c.letter())
-        push_range(mut out.buf, c.new_line, c.new.count, ',')
-        if out.color { out.buf.push_str(j.o.colors.plain) }
-        out.buf.push_byte('\n')
-        push_lines(mut out, j.o, j.a, c.old.at, c.old.bytes, less, j.o.colors.deleted)?
-        if c.old.count > 0 && c.new.count > 0 { out.buf.push_str("---\n") }
-        push_lines(mut out, j.o, j.b, c.new.at, c.new.bytes, more, j.o.colors.added)?
+        if slice.from == 0 {
+            if out.color { out.buf.push_str(j.o.colors.place) }
+            push_range(mut out.buf, c.old_line, c.old.count, ',')
+            out.buf.push_byte(c.letter())
+            push_range(mut out.buf, c.new_line, c.new.count, ',')
+            if out.color { out.buf.push_str(j.o.colors.plain) }
+            out.buf.push_byte('\n')
+        }
+        slice.push_part(mut out, j.o, j.a, c.old.at, c.old.bytes, 0, less, j.o.colors.deleted)?
+        if c.old.count > 0 && c.new.count > 0 && slice.from <= c.old.bytes && c.old.bytes < slice.to { out.buf.push_str("---\n") }
+        slice.push_part(mut out, j.o, j.b, c.new.at, c.new.bytes, c.old.bytes, more, j.o.colors.added)?
     }
 }
+
+pub fn write_normal(j: Job, mut out: Out) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } { write_slices(j, .Lines, mut out)? }
 
 /// Changes shown together, with the unchanged lines around them.
 priv struct Hunk {
@@ -219,7 +239,8 @@ priv fn push_unified_range(mut buf: std.bytes.Bytes, first: u64, count: u64) {
     }
 }
 
-pub fn write_unified(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// `write_unified` where hunks depend on what the changes hold or on the hunks before them.
+priv fn write_unified_hunks(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let same = j.o.look.blank_mark()
     let minus = j.o.look.mark("-", false)
     let plus = j.o.look.mark("+", false)
@@ -244,6 +265,77 @@ pub fn write_unified(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.s
         }
         push_lines(mut out, j.o, j.a, at, h.old_to - at, same, "")?
     }
+}
+
+/// Writes the changes of a slice in the unified format. Without lines to skip, a change starts a hunk
+/// when more unchanged lines are before it than the context of two hunks.
+pub fn write_unified_slice(j: Job, slice: Slice, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let same = j.o.look.blank_mark()
+    let minus = j.o.look.mark("-", false)
+    let plus = j.o.look.mark("+", false)
+    let at = slice.at
+    for _ in 0..slice.changes {
+        let before = at
+        let .Some(c) = at.step(j.script) else { return }
+        let starts = j.starts_hunk(before, c)
+        if slice.from == 0 && starts { push_hunk_start(j, before, c, at, same, mut out)? }
+        let gap = if starts { 0 } else { c.old.at - before.end }
+        slice.push_part(mut out, j.o, j.a, before.end, gap, 0, same, "")?
+        slice.push_part(mut out, j.o, j.a, c.old.at, c.old.bytes, gap, minus, j.o.colors.deleted)?
+        slice.push_part(mut out, j.o, j.b, c.new.at, c.new.bytes, gap + c.old.bytes, plus, j.o.colors.added)?
+        if slice.to < std.u64.MAX { continue }
+        let ahead = at
+        if ahead.step(j.script) is .Some(next) { if !j.starts_hunk(at, next) { continue } }
+        let (_, end) = lines_after(j, c)
+        push_lines(mut out, j.o, j.a, at.end, end - at.end, same, "")?
+    }
+}
+
+/// Whether the change `c`, which comes after `before`, starts a hunk.
+pub fn Job.starts_hunk(j: Job, before: Walk, c: Change) -> bool {
+    before.i + before.j == 0 || c.old.unchanged - before.unchanged > std.num.min(j.o.context, std.u64.MAX / 2) * 2
+}
+
+/// The number of context lines after the last change of a hunk and their end in the old file.
+priv fn lines_after(j: Job, c: Change) -> (u64, u64) {
+    let (to, new_to) = (c.old.at + c.old.bytes, c.new.at + c.new.bytes)
+    let after: u64 = 0
+    while after < j.o.context && to < j.a.len && new_to < j.b.len {
+        to = next_line(j.a, to, j.a.len)
+        new_to = next_line(j.b, new_to, j.b.len)
+        after += 1
+    }
+    (after, to)
+}
+
+/// Writes the line that starts a hunk, and the context before its first change `c`. `at` is behind
+/// that change.
+priv fn push_hunk_start(j: Job, before: Walk, c: Change, at: Walk, same: Mark, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let last = c
+    let ahead = at
+    loop {
+        let here = ahead
+        let .Some(next) = ahead.step(j.script) else { break }
+        if j.starts_hunk(here, next) { break }
+        last = next
+    }
+    let lines = std.num.min(j.o.context, c.old.unchanged - before.unchanged)
+    let from = c.old.at
+    for _ in 0..lines { from = prev_line(j.a, from, 0) }
+    let (after, _) = lines_after(j, last)
+    if out.color { out.buf.push_str(j.o.colors.place) }
+    out.buf.push_str("@@ -")
+    push_unified_range(mut out.buf, c.old_line - lines, last.old_line + last.old.count + after - (c.old_line - lines))
+    out.buf.push_str(" +")
+    push_unified_range(mut out.buf, c.new_line - lines, last.new_line + last.new.count + after - (c.new_line - lines))
+    out.buf.push_str(" @@")
+    if out.color { out.buf.push_str(j.o.colors.plain) }
+    out.buf.push_byte('\n')
+    push_lines(mut out, j.o, j.a, from, c.old.at - from, same, "")?
+}
+
+pub fn write_unified(j: Job, mut out: Out) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    if j.o.skips.any() || j.o.headings.len() > 0 { write_unified_hunks(j, mut out)? } else { write_slices(j, .Hunks, mut out)? }
 }
 
 pub fn write_context(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {

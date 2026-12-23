@@ -1,0 +1,241 @@
+// Kernel: read_lines finds newlines 64 bytes at a time and hashes each line; match_group joins one group of hashes.
+// Reference: src/table_tests.blood#slow_ids
+// Test: src/table_tests.blood#lines get equal ids exactly when their bytes are equal
+namespace bdiff
+
+/// Groups that the lines are split into by their hash. Lines of different groups never match, so each group
+/// has a table of its own, and that fits in the first cache of a core for files of 20 MB.
+priv const GROUPS: u64 = 64
+priv const GROUP_BITS: u64 = 6
+
+/// The lines that start in one stretch of a file.
+priv struct Stretch {
+    /// Where each line begins, from the first byte of the window.
+    starts: Vec<u32>
+    /// The group each line is in.
+    groups: Vec<u8>
+    /// The hashes, all of the first group before those of the second. Those of group `g` start at
+    /// `bounds[g]`.
+    hashes: Vec<u64>
+    bounds: Vec<u32>
+}
+
+/// What the lines of one group have in common.
+priv struct Joined {
+    /// For each line, the old ones before the new ones, zero or a number that it shares with its equals
+    /// in the other file.
+    ids: Vec<u32>
+    /// The largest of those numbers.
+    count: u32
+}
+
+priv struct KeptLines { lines: Vec<u32>, ids: Vec<u32> }
+
+/// Reads whole windows at once, as `clear` and one call of `grow` with `last` would, with several
+/// tasks. Each of them reads `stretch` bytes at a time. The result does not depend on their number.
+pub fn Table.fill(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from: u64, b_to: u64, stretch: u64) needs { std.tasks.Tasks }
+    requires a_to - a_from < 0xffff_ffff && b_to - b_from < 0xffff_ffff
+{
+    // The stretches of the old file, then those of the new one.
+    let cuts: Vec<(bool, u64)> = []
+    let at: u64 = 0
+    while at < a_to - a_from {
+        cuts.push((false, at))
+        at += stretch
+    }
+    let old_cuts = cuts.len()
+    at = 0
+    while at < b_to - b_from {
+        cuts.push((true, at))
+        at += stretch
+    }
+    let read = std.tasks.par_map_dynamic(cuts, 1, { c =>
+        let (is_new, from) = c
+        if is_new { read_lines(b, b_from, b_to, from, stretch) } else { read_lines(a, a_from, a_to, from, stretch) }
+    })
+    // Where the lines of a stretch start among those of their group, and among all lines of their file.
+    let places: Vec<u32> = Vec.with_capacity(read.len() * GROUPS)
+    let sizes: [u32; 64] = [0; 64]
+    let old_sizes: [u32; 64] = [0; 64]
+    let firsts: Vec<(u64, u32)> = []
+    let lines: u32 = 0
+    for i in 0..read.len() {
+        if i == old_cuts {
+            old_sizes = sizes
+            lines = 0
+        }
+        firsts.push((i, lines))
+        lines += read[i].starts.len().to_u32()
+        for g in 0..GROUPS {
+            places.push(sizes[g])
+            sizes[g] += read[i].bounds[g + 1] - read[i].bounds[g]
+        }
+    }
+    if old_cuts == read.len() { old_sizes = sizes }
+    let groups = [g for g in 0..GROUPS]
+    let joined = std.tasks.par_map_dynamic(groups, 1, { g => join_group(read, old_cuts, g, old_sizes[g].to_u64(), sizes[g].to_u64()) })
+    let bases: [u32; 64] = [0; 64]
+    let count: u32 = 1
+    for g in 0..GROUPS {
+        bases[g] = count - 1
+        count += joined[g].count
+    }
+    let kept = std.tasks.par_map_dynamic(firsts, 1, { f =>
+        let (i, first) = f
+        keep_lines(read[i], first, places.view_of()[i * GROUPS..(i + 1) * GROUPS], joined, bases)
+    })
+    t.count = count.to_u64()
+    gather(mut t.old, read.view_of()[..old_cuts], kept.view_of()[..old_cuts], a_to - a_from)
+    gather(mut t.new, read.view_of()[old_cuts..], kept.view_of()[old_cuts..], b_to - b_from)
+}
+
+/// Reads the lines that start in the `stretch` bytes at `from` of the window `d[base..end]`.
+@overflow(wrap)
+priv fn read_lines(d: [u8], base: u64, end: u64, from: u64, stretch: u64) -> Stretch {
+    let start = if from == 0 { base } else { next_line(d, base + from - 1, end) }
+    let to = std.num.min(base + from + stretch, end)
+    let starts: Vec<u32> = Vec.with_capacity(stretch / 32)
+    let groups: Vec<u8> = Vec.with_capacity(stretch / 32)
+    let found: Vec<u64> = Vec.with_capacity(stretch / 32)
+    let sizes: [u32; 64] = [0; 64]
+    let i = start
+    while i < to {
+        // The last line may go on behind the stretch.
+        let newline: u64 = 0
+        let step: u64 = 64
+        if i + 64 <= to {
+            newline = (std.simd.u8x32.load(d, i) == '\n').bitmask().to_u64() | ((std.simd.u8x32.load(d, i + 32) == '\n').bitmask().to_u64() << 32)
+        } else {
+            step = to - i
+            for k in 0..step { if d[i + k] == '\n' { newline |= 1u64 << k } }
+        }
+        while newline != 0 {
+            let next = i + newline.trailing_zeros() + 1
+            let h = line_hash(d, start, next - start)
+            let g = h >> (64 - GROUP_BITS)
+            starts.push((start - base).to_u32())
+            groups.push(g.to_u8())
+            found.push(h)
+            sizes[g] += 1
+            start = next
+            newline &= newline - 1
+        }
+        i += step
+    }
+    if start < to {
+        let h = line_hash(d, start, next_line(d, to - 1, end) - start)
+        let g = h >> (64 - GROUP_BITS)
+        starts.push((start - base).to_u32())
+        groups.push(g.to_u8())
+        found.push(h)
+        sizes[g] += 1
+    }
+    let bounds: Vec<u32> = Vec.with_capacity(GROUPS + 1)
+    let ends: [u32; 64] = [0; 64]
+    let n: u32 = 0
+    for g in 0..GROUPS {
+        bounds.push(n)
+        ends[g] = n
+        n += sizes[g]
+    }
+    bounds.push(n)
+    let hashes: Vec<u64> = Vec.filled(found.len(), 0)
+    for k in 0..found.len() {
+        let g = groups[k].to_u64()
+        hashes[ends[g].to_u64()] = found[k]
+        ends[g] += 1
+    }
+    Stretch { starts: move starts, groups: move groups, hashes: move hashes, bounds: move bounds }
+}
+
+/// Finds the lines of group `g` that both files have. `old_lines` of its `lines` are old.
+@overflow(wrap)
+priv fn join_group(read: Vec<Stretch>, old_cuts: u64, g: u64, old_lines: u64, lines: u64) -> Joined {
+    let bits: u64 = 4
+    while (1u64 << bits) * 3 < old_lines * 4 { bits += 1 }
+    let mask = (1u64 << bits) - 1
+    // A slot holds one more than the number of an entry below as much of its hash as fits.
+    let slots: Vec<u64> = Vec.filled(1u64 << bits, 0)
+    // For each entry zero, or its number once a new line has asked for it.
+    let shared: Vec<u32> = Vec.filled(old_lines + 1, 0)
+    let ids: Vec<u32> = Vec.with_capacity(lines)
+    let entries: u64 = 0
+    let count: u32 = 0
+    for i in 0..read.len() {
+        let hashes = read[i].hashes.view_of()[read[i].bounds[g].to_u64()..read[i].bounds[g + 1].to_u64()]
+        for h in hashes {
+            let slot = h << GROUP_BITS >> (64 - bits)
+            loop {
+                let e = slots[slot]
+                if e == 0 {
+                    if i >= old_cuts {
+                        ids.push(0)
+                        break
+                    }
+                    entries += 1
+                    slots[slot] = (h & ~mask) | (entries & mask)
+                    ids.push(entries.to_u32())
+                    break
+                }
+                if (e ^ h) & ~mask == 0 {
+                    let entry = e & mask
+                    if i >= old_cuts {
+                        if shared[entry] == 0 {
+                            count += 1
+                            shared[entry] = count
+                        }
+                        ids.push(shared[entry])
+                    } else {
+                        ids.push(entry.to_u32())
+                    }
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+    }
+    for k in 0..old_lines { ids[k] = shared[ids[k].to_u64()] }
+    Joined { ids: move ids, count }
+}
+
+/// Lists the lines of a stretch that the other file has too. `first` is the number of its first line, and
+/// `places` says where its lines start in each group.
+@overflow(wrap)
+priv fn keep_lines(s: Stretch, first: u32, places: [u32], joined: Vec<Joined>, bases: [u32; 64]) -> KeptLines {
+    let at: [u32; 64] = [0; 64]
+    for g in 0..GROUPS { at[g] = places[g] }
+    let lines: Vec<u32> = []
+    let ids: Vec<u32> = []
+    for i in 0..s.groups.len() {
+        let g = s.groups[i].to_u64()
+        let id = joined[g].ids[at[g].to_u64()]
+        at[g] += 1
+        if id != 0 {
+            lines.push(first + i.to_u32())
+            ids.push(bases[g] + id)
+        }
+    }
+    KeptLines { lines: move lines, ids: move ids }
+}
+
+/// Puts the lines of all stretches together.
+priv fn gather(mut l: Lines, read: [Stretch], kept: [KeptLines], size: u64) {
+    l.starts.clear()
+    l.ids.clear()
+    l.kept.clear()
+    l.kept_ids.clear()
+    let (lines, shared): (u64, u64) = (1, 0)
+    for i in 0..read.len {
+        lines += read[i].starts.len()
+        shared += kept[i].lines.len()
+    }
+    l.starts.reserve(lines)
+    l.kept.reserve(shared)
+    l.kept_ids.reserve(shared)
+    for i in 0..read.len {
+        l.starts.append_copy(read[i].starts)
+        l.kept.append_copy(kept[i].lines)
+        l.kept_ids.append_copy(kept[i].ids)
+    }
+    l.starts.push(size.to_u32())
+}

@@ -1,0 +1,117 @@
+namespace bdiff
+
+/// A share of the output, made ahead of its turn.
+pub struct Share {
+    pub out: Out
+    pub status: u8 = SAME
+    /// Whether it was too long to hold back, so that it is still to be made.
+    pub later: bool = false
+}
+
+/// Where shares come together in order.
+pub struct Desk {
+    pub out: Out
+    /// The worst status so far.
+    pub status: u8
+    /// What went wrong with the output. Nothing is written after that.
+    pub trouble: Option<std.sys.IoError>
+}
+
+/// Shares that wait for the ones before them.
+priv struct Queue {
+    ready: Vec<Option<Share>>
+    /// The share whose turn it is.
+    next: u64
+    /// Whether some task is writing now. It goes on with shares that become ready meanwhile.
+    busy: bool
+}
+
+/// The next share and its number, if it is ready and falls to the caller. `goes_on` says that the
+/// caller wrote the share before it.
+priv fn Queue.take(mut q: Queue, goes_on: bool) -> Option<(u64, Share)> {
+    if q.busy && !goes_on { return .None }
+    let found: Option<Share> = .None
+    if q.next < q.ready.len() { found = std.mem.replace(mut q.ready[q.next], .None) }
+    q.busy = found is .Some(_)
+    let .Some(s) = move found else { return .None }
+    q.next += 1
+    .Some((q.next - 1, move s))
+}
+
+/// Output that several tasks make at the same time, share by share, and that is written in order. Each
+/// task claims shares and gives them back until there are none left.
+pub linear struct Turns {
+    priv queue: std.sync.Mutex<Queue>
+    pub desk: std.sync.Mutex<Desk>
+    priv claimed: std.sync.Atomic<u64>
+    priv waiting: std.sync.Atomic<u64>
+    count: u64
+}
+
+/// Starts output of `count` shares, to be written to `out`. `close` gives `out` back.
+pub fn Turns.open(count: u64, mut out: Out) -> Turns {
+    let ready: Vec<Option<Share>> = []
+    for _ in 0..count { ready.push(.None) }
+    let empty = Out.holding(out)
+    Turns {
+        queue: std.sync.Mutex.new(Queue { ready: move ready, next: 0, busy: false }),
+        desk: std.sync.Mutex.new(Desk { out: std.mem.replace(mut out, move empty), status: SAME, trouble: .None }),
+        claimed: std.sync.Atomic.new(0u64),
+        waiting: std.sync.Atomic.new(0u64),
+        count,
+    }
+}
+
+/// Claims up to `n` shares in a row that nobody works on. There are none left when the range is empty.
+pub fn Turns.claim(t: Turns, n: u64) -> (u64, u64) {
+    let from = std.num.min(t.claimed.fetch_add(n, .Relaxed), t.count)
+    (from, std.num.min(from + n, t.count))
+}
+
+/// Bytes of the shares that wait for their turn.
+pub fn Turns.waiting_bytes(t: Turns) -> u64 { t.waiting.load(.Relaxed) }
+
+/// Gives back share `i`, and writes it and those behind it as far as they are ready, unless another
+/// task does so already. A number means that this share was left for later: the caller now makes it
+/// at the desk and then calls `go_on`.
+pub fn Turns.give(t: Turns, i: u64, move made: Share) -> Option<u64> needs { std.sys.Stdio } {
+    let _ = t.waiting.fetch_add(made.out.buf.len(), .Relaxed)
+    let held: Option<Share> = .Some(move made)
+    t.queue.with({ mut q => q.ready[i] = std.mem.replace(mut held, .None) })
+    t.write_ready(false)
+}
+
+pub fn Turns.go_on(t: Turns) -> Option<u64> needs { std.sys.Stdio } { t.write_ready(true) }
+
+priv fn Turns.write_ready(t: Turns, goes_on: bool) -> Option<u64> needs { std.sys.Stdio } {
+    let going = goes_on
+    loop {
+        let .Some(turn) = t.queue.with({ mut q => q.take(going) }) else { return .None }
+        going = true
+        let (at, share) = move turn
+        let _ = t.waiting.fetch_sub(share.out.buf.len(), .Relaxed)
+        if !t.desk.with({ mut d => d.add(share) }) {
+            // Nobody will read the rest.
+            let _ = t.claimed.fetch_add(t.count, .Relaxed)
+            return .None
+        }
+        if share.later { return .Some(at) }
+    }
+}
+
+/// Writes a share and says whether that went well.
+priv fn Desk.add(mut d: Desk, s: Share) -> bool needs { std.sys.Stdio } {
+    if d.trouble is .None { try { d.out.take(s.out)? } catch { e => d.trouble = .Some(e) } }
+    d.status = std.num.max(d.status, s.status)
+    d.trouble is .None
+}
+
+/// Ends the output and gives the worst status of all shares.
+pub fn Turns.close(move t: Turns, mut out: Out) -> u8 fails { std.sys.IoError } {
+    let Turns { queue, desk, .. } = move t
+    let _ = queue.into_inner()
+    let Desk { out: written, status, trouble } = desk.into_inner()
+    out = move written
+    if move trouble is .Some(e) { fail e }
+    status
+}

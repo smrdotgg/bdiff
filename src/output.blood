@@ -67,6 +67,11 @@ pub fn Out.complain_io(mut out: Out, e: std.sys.IoError) needs { std.sys.Stdio }
 /// Writes what `from` held.
 pub fn Out.take(mut out: Out, from: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if from.errors.len() > 0 { let _ = try std.sys.Stdio.write_err_bytes(from.errors.view_of()) }
+    if from.buf.len() >= OUT_LIMIT && !out.held && !out.paged {
+        out.flush()?
+        std.sys.Stdio.write_out(from.buf.view_of())?
+        return
+    }
     out.buf.push_bytes(from.buf.view_of())
     if out.buf.len() >= OUT_LIMIT { out.flush()? }
 }

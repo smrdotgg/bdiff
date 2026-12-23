@@ -59,13 +59,22 @@ pub fn plain_form(d: [u8], r: Rules) -> std.bytes.Bytes {
     out
 }
 
-/// Appends a line with its tabs as spaces. After a backspace or a carriage return columns no longer
-/// say where a tab leads, so from there on tabs only equal tabs.
+/// Appends a line with its tabs as spaces. Where backspaces and carriage returns move the column, GNU diff
+/// takes a tab for the same number of spaces only if that holds with these moves and also with every
+/// byte counted as one column. So the form of such a line has both.
 priv fn push_expanded(mut out: std.bytes.Bytes, line: [u8], tabsize: u64) {
+    push_columns(mut out, line, tabsize, false)
+    if line.any({ c => c == 8 || c == '\r' }) {
+        // No tab is left in either part, so this one cannot be mistaken.
+        out.push_byte('\t')
+        push_columns(mut out, line, tabsize, true)
+    }
+}
+
+priv fn push_columns(mut out: std.bytes.Bytes, line: [u8], tabsize: u64, moves: bool) {
     let column: u64 = 0
-    let known = true
     for c in line {
-        if c == '\t' && known {
+        if c == '\t' {
             let to = column + tabsize - column % tabsize
             while column < to {
                 out.push_byte(' ')
@@ -73,9 +82,8 @@ priv fn push_expanded(mut out: std.bytes.Bytes, line: [u8], tabsize: u64) {
             }
             continue
         }
-        if c == 8 || c == '\r' { known = false }
         out.push_byte(c)
-        column += 1
+        if moves && c == '\r' { column = 0 } else if moves && c == 8 { column = column.saturating_sub(1) } else { column += 1 }
     }
 }
 

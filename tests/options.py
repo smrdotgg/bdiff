@@ -144,6 +144,8 @@ def fixed_cases(root):
     put("code2", "int main(void) \n{\n1\n2\n3\n4\n5\nX\n7\n  sub foo bar baz quux 0123456789 0123456789 0123456789\n8\n9\nq\nw\nR\n")
     put("wide1", "h\u00e9llo w\u00f6rld \u3042\u3044\u3046\ne\u0301 combining\tx\n"); put("wide2", "h\u00e9llo w\u00f6rld \u3042\ne\u0301 combined\tx\n"); put("raw", b"a\xff\xfeb\tc\n\xe3\x81\n")
     put("fold1", "\u00e9A\nSTRA\u00dfE\nq\n"); put("fold2", "\u00c9a\nstra\u00dfe\nq\n")
+    moves = [pre + "%s" + end for pre in ("\b", "a\b", "ab\b\b\b", "a\r", "a\rbc", "a\t\b", "abc", "\u00e9") for end in ("x", "\bx", "\r\ty")]
+    put("moves1", "".join(m % "\t" + "%d\n" % n for m in moves for n in range(1, 9))); put("moves2", "".join(m % (" " * n) + "%d\n" % n for m in moves for n in range(1, 9)))
     put("patterns", "*.o  \n\n  only\nA\n")
     for name, text in {"x/A": "1", "y/a": "2", "x/b": "1", "y/b": "2", "x/c.o": "q", "x/s/b.o": "1", "y/s/b.o": "2", "x/s/Z": "3", "x/only": "k", "y/yonly": "k",
                        "x/same": "s", "y/same": "s", "y/n": "t", "x/.hid": "1", "y/.hid": "2", "x/kind/f": "1", "y/kind": "f",
@@ -175,6 +177,7 @@ def fixed_cases(root):
         yield ["-u", "-F", r, "star", "c"], b"", ENV
     for r in ("^.\\{8\\}w", "\u00e9", "[[:alpha:]]\\{5\\} w", "^h\\w", "\u3042.", "\u3042$", "[^\u3042]$", "\\bw"):
         for env in (ENV, {**ENV, "LC_ALL": UTF8}): yield ["-I", r, "wide1", "none"], b"", env
+    for o in ("-E", "-E --tabsize=1", "-E --tabsize=2", "-E --tabsize=3 -Z", "-E --tabsize=4 -i", "-Eb"): yield o.split() + ["moves1", "moves2"], b"", ENV
     for pairs in (("noend1", "noend2"), ("noend2", "noend1"), ("noend1", "noend3"), ("noend1", "noend1"), ("noend3", "none"), ("none", "noend1"), ("dots1", "dots2"), ("code1", "code2"), ("a", "b"), ("a", "a"), ("c", "none"),
                   ("none", "none"), ("wide1", "wide2"), ("raw", "wide1"), ("none", "nope"), ("l1", "l2"), ("dang", "a"), ("dang", "dang2"), ("fold1", "fold2")):
         for o in ("", "-u", "-c", "-e", "-f", "-n", "-y -W20", "-y -W37", "-yt -W30", "-y --left-column", "-y --suppress-common-lines -W20", "-D X", "-b", "-Z -y -W20", "-E", "-B", "-i", "--strip-trailing-cr", "-q", "-qs", "-s", "-ys -W20",

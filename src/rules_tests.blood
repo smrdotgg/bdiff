@@ -6,6 +6,8 @@ priv fn alike(r: Rules, a: str, b: str) -> bool { plain_form(a, r).view_of().eq(
 test "each white space rule ignores what it says and no more" {
     let tabs = Rules { space: .Tabs }
     assert alike(tabs, "\tx\n", "        x\n") && alike(tabs, "ab\tx\n", "ab      x\n") && !alike(tabs, "x \n", "x\n")
+    let two = Rules { space: .Tabs, tabsize: 2 }
+    assert alike(two, "a\u{8}\tx\n", "a\u{8}  x\n") && !alike(two, "\u{8}\tx\n", "\u{8}  x\n") && !alike(two, "\u{8}\tx\n", "\u{8} x\n")
     let end = Rules { space: .End }
     assert alike(end, "x \t\r\n", "x\n") && alike(end, "x", "x \n") && !alike(end, " x\n", "x\n") && !alike(end, "a b\n", "a  b\n")
     let amount = Rules { space: .Amount }

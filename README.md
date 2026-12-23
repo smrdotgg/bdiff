@@ -22,17 +22,17 @@ glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9).
 <!-- benchmark table -->
 | | bdiff | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
 |:--|--:|--:|--:|--:|--:|--:|
-| 90 MB, equal | **17.0 ms** | 142 ms | 161 ms | **17.0 ms** | 0.1 MB | 170.8 MB |
-| 90 MB, 10 lines changed | **22.0 ms** | 546 ms | 1.31 s | 39.0 ms | 0.1 MB | 267.7 MB |
-| 90 MB, 1% of lines changed | **38.0 ms** | 691 ms | 1.37 s | 62.7 ms | 1.5 MB | 290.6 MB |
-| 12 MB, every other line changed | 45.7 ms | 84.3 ms | 186 ms | **43.7 ms** | 17.7 MB | 40.2 MB |
-| 18 MB, nothing in common | 51.0 ms | 155 ms | 337 ms | **47.8 ms** | 11.7 MB | 65.7 MB |
-| 12 MB, blocks in a new order | **31.9 ms** | 1.80 s | 711 ms | 1.29 s | 5.0 MB | 40.1 MB |
-| 60,000 lines, 40 different ones | **27.4 ms** | 1.07 s | 218 ms | 803 ms | 13.6 MB | 5.1 MB |
-| SQLite 3.44 to 3.50, one 9 MB file | **21.2 ms** | 91.1 ms | 118 ms | 28.2 ms | 8.1 MB | 36.3 MB |
-| Linux 6.6 to 6.7, whole tree | **604 ms** | 2.61 s | 11.19 s | 1.75 s | 24.6 MB | 58.8 MB |
+| 90 MB, equal | 17.5 ms | 210 ms | 179 ms | **16.5 ms** | 0.1 MB | 170.8 MB |
+| 90 MB, 10 lines changed | **22.1 ms** | 625 ms | 1.40 s | 41.3 ms | 0.1 MB | 267.7 MB |
+| 90 MB, 1% of lines changed | **40.3 ms** | 755 ms | 1.48 s | 66.5 ms | 1.5 MB | 290.6 MB |
+| 12 MB, every other line changed | **51.9 ms** | 101 ms | 218 ms | **50.9 ms** | 15.4 MB | 40.2 MB |
+| 18 MB, nothing in common | **51.1 ms** | 158 ms | 339 ms | 54.3 ms | 10.5 MB | 65.7 MB |
+| 12 MB, blocks in a new order | **36.1 ms** | 2.02 s | 829 ms | 1.51 s | 5.0 MB | 40.1 MB |
+| 60,000 lines, 40 different ones | **35.3 ms** | 1.21 s | 266 ms | 928 ms | 15.6 MB | 5.1 MB |
+| SQLite 3.44 to 3.50, one 9 MB file | **30.5 ms** | 117 ms | 204 ms | 36.8 ms | 8.1 MB | 36.3 MB |
+| Linux 6.6 to 6.7, whole tree | **671 ms** | 2.82 s | 15.26 s | 1.49 s | 28.0 MB | 58.8 MB |
 
-Measured on AMD EPYC 9V74 80-Core Processor and AMD EPYC 9V45 96-Core Processor.
+Measured on AMD EPYC 7763 64-Core Processor and INTEL(R) XEON(R) PLATINUM 8573C.
 <!-- end of benchmark table -->
 
 Every program wrote a unified diff to a file in memory. The numbers are the fastest of 11 runs on

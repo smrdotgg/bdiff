@@ -77,7 +77,8 @@ pub fn Content.close(move c: Content) needs { std.os.Libc } {
 /// another where the system maps them at once, as macOS does. A map of a longer file might push itself out
 /// of memory again.
 pub fn Content.make_ready(c: Content) {
-    if std.os.target() is .MacOs && c.map.len() <= READY_LIMIT { let _ = try c.map.advise(.WillNeed) }
+    let n = c.map.len()
+    if std.os.target() is .MacOs && n >= MAP_FROM && n <= READY_LIMIT { let _ = try c.map.advise(.WillNeed) }
 }
 
 /// The open files behind two texts, for reading them by offset.

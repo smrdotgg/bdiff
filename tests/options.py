@@ -189,6 +189,12 @@ def without_now(result):
     return code, re.sub(rb"(?m)^((?:---|\+\+\+|\*\*\*) -\t).*?( [-+]\d{4})?$", rb"\1NOW\2", out), err
 
 
+def comparable(args, env):
+    """On macOS, C's isprint counts single bytes of a UTF-8 character as printable, so GNU diff puts tabs
+    after them elsewhere there."""
+    return sys.platform == "linux" or env["LC_ALL"] == "C" or not {"-t", "-yt"} & set(args)
+
+
 def compare(bdiff, args, cwd, stdin, env):
     want = call(GNU, args, cwd, stdin, env)
     got = call(bdiff, args, cwd, stdin, env)
@@ -213,12 +219,13 @@ def job(work):
         fixed, rand = Path(tmp, "fixed"), Path(tmp, "random")
         fixed.mkdir(); rand.mkdir()
         for i, (args, stdin, env) in enumerate(fixed_cases(fixed) if fixed_too else ()):
-            if i % parts != part: continue
+            if i % parts != part or not comparable(args, env): continue
             total += 1
             found = compare(bdiff, args, fixed, stdin, env)
             if found: wrong.append(("fixed", args, env["LC_ALL"], found))
         for i in range(rounds):
             args, stdin, env = random_case(r, rand)
+            if not comparable(args, env): continue
             total += 1
             found = compare(bdiff, args, rand, stdin, env)
             if found: wrong.append((f"seed {seed} part {part} round {i}", args, env["LC_ALL"], found))

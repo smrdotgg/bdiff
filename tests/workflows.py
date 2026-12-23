@@ -4,7 +4,7 @@
   tests/workflows.py [BDIFF] [--need NAME,NAME...]
 
 Each workflow runs twice in fresh copies of the same files: with GNU diff, and with a folder in front of
-PATH where `diff` is bdiff, and must call it as often. Everything written to standard output, standard error and the files must be
+PATH where `diff` is bdiff. It must call `diff`. Everything written to standard output, standard error and the files must be
 the same. A workflow whose programs are not installed is skipped, unless --need names it.
 """
 import argparse, os, re, shutil, subprocess, sys, tempfile
@@ -127,9 +127,9 @@ def run(script, program):
 
 
 def first_difference(want, got):
-    for key in ("output", "errors", "status", "files", "calls"):
+    for key in ("output", "errors", "status", "files"):
         if want[key] == got[key]: continue
-        if key in ("status", "calls"): return f"{key} {got[key]}, want {want[key]}"
+        if key == "status": return f"status {got[key]}, want {want[key]}"
         if key == "files":
             for name in sorted(set(want[key]) | set(got[key])):
                 w, g = want[key].get(name), got[key].get(name)

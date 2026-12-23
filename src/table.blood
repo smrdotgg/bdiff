@@ -53,17 +53,18 @@ priv fn rare_hash(d: [u8], at: u64, n: u64) -> u64 {
     mix_block(w, KEEP[..BLOCK_BYTES], h)
 }
 
-/// One window of one file. `starts[i]` is where line `i` begins, counted from the window's first
-/// byte, with one more entry for the end. `hashes` has the hash of each line. `kept` lists the lines
+/// One window of one file with `count` lines. `starts[i]` is where line `i` begins, counted from the window's
+/// first byte, with one more entry for the end. `hashes` has the hash of each line. Both may be longer. `kept` lists the lines
 /// the other window also has, and `kept_ids` their ids.
 pub struct Lines {
+    pub count: u64
     pub starts: Vec<u32>
     pub hashes: Vec<u64>
     pub kept: Vec<u32>
     pub kept_ids: Vec<u32>
 }
 
-pub fn Lines.new() -> Lines { Lines { starts: [], hashes: [], kept: [], kept_ids: [] } }
+pub fn Lines.new() -> Lines { Lines { count: 0, starts: [0], hashes: [], kept: [], kept_ids: [] } }
 
 /// Bytes of a file read at a time. They and what is found in them fit in the first cache.
 pub const CHUNK: u64 = 8192
@@ -73,9 +74,6 @@ pub const CHUNK: u64 = 8192
 /// share a hash, so callers compare the text before they trust a match.
 pub struct Table {
     priv slots: Vec<u32>
-    /// Room for the lines that end in one chunk: where they end, and their hashes.
-    priv ends: Vec<u32>
-    priv found: Vec<u64>
     /// Two bits of one word for each hash that occurs in the old window, and for those of the new one that
     /// the old one may have.
     priv old_marks: Vec<u64>
@@ -87,7 +85,7 @@ pub struct Table {
 }
 
 pub fn Table.new() -> Table {
-    Table { slots: [], ends: [], found: [], old_marks: [], new_marks: [], count: 1, old: Lines.new(), new: Lines.new() }
+    Table { slots: [], old_marks: [], new_marks: [], count: 1, old: Lines.new(), new: Lines.new() }
 }
 
 /// One more than the largest id.
@@ -104,15 +102,19 @@ pub fn Table.settle(mut t: Table) {
 
 /// Forgets all lines.
 pub fn Table.clear(mut t: Table) {
-    clear_lines(mut t.old)
-    clear_lines(mut t.new)
+    t.old.count = 0
+    t.new.count = 0
 }
 
-priv fn clear_lines(mut l: Lines) {
-    l.starts.clear()
-    l.starts.push(0)
-    l.hashes.clear()
+/// Makes `v` at least `n` long. Only its first `used` items are kept.
+priv fn lengthen<T: std.Copy>(mut v: Vec<T>, used: u64, n: u64, move zero: T) {
+    if v.len() >= n { return }
+    let all = Vec.filled(std.num.max(n, 2 * v.len()), move zero)
+    copy_first(mut all, v.view_of()[..used])
+    v = move all
 }
+
+priv fn copy_first<T: std.Copy>(mut to: Vec<T>, from: [T]) { for i in 0..from.len { to[i] = from[i] } }
 
 /// Clears the first `n` places, adding them if they are not there.
 priv fn zero_first<T: std.Copy>(mut v: Vec<T>, n: u64, move zero: T) {
@@ -174,28 +176,31 @@ pub fn hash_lines(d: [u8], base: u64, start: u64, ends: [u32], mut found: [u64])
 }
 
 /// Appends the lines of `d[base..end]` that `l` does not have yet.
-priv fn read_on(mut l: Lines, d: [u8], base: u64, end: u64, mut ends: Vec<u32>, mut found: Vec<u64>) {
-    let start = l.starts[l.starts.len() - 1].to_u64()
-    let at = base + start
+priv fn read_on(mut l: Lines, d: [u8], base: u64, end: u64) {
+    let first = base + l.starts[l.count].to_u64()
+    let at = first
     while at < end {
         let to = std.num.min(at + CHUNK, end)
-        let room = ends.view_of_mut()
-        let n = find_ends(d, base, at, to, mut room)
+        let n = l.count
+        lengthen(mut l.starts, n + 1, n + CHUNK + 5, 0)
+        let ends = l.starts.slice_mut(n + 1, n + CHUNK + 5)
+        let found = find_ends(d, base, at, to, mut ends)
         // The last line may lack its newline.
         if to == end && d[end - 1] != '\n' {
-            room[n] = (end - base).to_u32()
-            n += 1
+            ends[found] = (end - base).to_u32()
+            found += 1
         }
-        if at == base + start {
+        if at == first {
             // About as many lines as the rest will have.
-            let more = (end - at) / (to - at) * (n + n / 8) + CHUNK / 64
-            l.starts.reserve(more)
-            l.hashes.reserve(more)
+            let more = (end - at) / (to - at) * (found + found / 8) + CHUNK + CHUNK / 64
+            lengthen(mut l.starts, n + 1 + found, n + 5 + more, 0)
+            lengthen(mut l.hashes, n, n + more, 0)
         }
-        let made = found.view_of_mut()
-        hash_lines(d, base, l.starts[l.starts.len() - 1].to_u64(), ends.view_of()[..n], mut made)
-        for i in 0..n { l.starts.push(ends[i]) }
-        for i in 0..n { l.hashes.push(found[i]) }
+        lengthen(mut l.hashes, n, n + found, 0)
+        let made = l.hashes.slice_mut(n, n + found)
+        let lines = l.starts.view_of()[n..n + found + 1]
+        hash_lines(d, base, lines[0].to_u64(), lines[1..], mut made)
+        l.count = n + found
         at = to
     }
 }
@@ -206,12 +211,8 @@ priv fn read_on(mut l: Lines, d: [u8], base: u64, end: u64, mut ends: Vec<u32>, 
 pub fn Table.grow(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from: u64, b_to: u64)
     requires a_to - a_from < 0xffff_ffff && b_to - b_from < 0xffff_ffff
 {
-    if t.ends.len() == 0 {
-        t.ends = Vec.filled(CHUNK + 4, 0)
-        t.found = Vec.filled(CHUNK + 4, 0)
-    }
-    read_on(mut t.old, a, a_from, a_to, mut t.ends, mut t.found)
-    read_on(mut t.new, b, b_from, b_to, mut t.ends, mut t.found)
+    read_on(mut t.old, a, a_from, a_to)
+    read_on(mut t.new, b, b_from, b_to)
     t.join()
 }
 
@@ -244,15 +245,16 @@ priv fn marked(marks: [u64], bits: u64, hashes: [u64]) -> Vec<u32> {
 /// Finds the lines that both windows have. No edit script can keep the rest.
 @overflow(wrap)
 priv fn Table.join(mut t: Table) {
-    let (old_lines, new_lines) = (t.old.hashes.len(), t.new.hashes.len())
+    let (old_lines, new_lines) = (t.old.count, t.new.count)
+    let (old_hashes, new_hashes) = (t.old.hashes.view_of()[..old_lines], t.new.hashes.view_of()[..new_lines])
     // Most lines that the other window lacks have bits of their own, and are done without a lookup.
     let bits: u64 = 9
     while (1u64 << bits) < 8 * std.num.max(old_lines, new_lines) { bits += 1 }
     let words = 1u64 << (bits - 6)
     zero_first(mut t.old_marks, words, 0)
     let old_marks = t.old_marks.slice_mut(0, words)
-    for h in t.old.hashes { mark(mut old_marks, bits, h) }
-    t.new.kept = marked(t.old_marks, bits, t.new.hashes)
+    for h in old_hashes { mark(mut old_marks, bits, h) }
+    t.new.kept = marked(t.old_marks, bits, new_hashes)
     if t.new.kept.len() >= new_lines - new_lines / 8 && old_lines <= new_lines + new_lines / 8 {
         // Then the new window has most lines of the old one too, and looking for the others takes longer
         // than keeping them for now.
@@ -260,14 +262,14 @@ priv fn Table.join(mut t: Table) {
     } else {
         zero_first(mut t.new_marks, words, 0)
         let new_marks = t.new_marks.slice_mut(0, words)
-        for i in t.new.kept { mark(mut new_marks, bits, t.new.hashes[i.to_u64()]) }
-        t.old.kept = marked(t.new_marks, bits, t.old.hashes)
+        for i in t.new.kept { mark(mut new_marks, bits, new_hashes[i.to_u64()]) }
+        t.old.kept = marked(t.new_marks, bits, old_hashes)
     }
     let slot_bits: u64 = 4
     while (1u64 << slot_bits) < 2 * t.old.kept.len() { slot_bits += 1 }
     zero_first(mut t.slots, 1u64 << slot_bits, 0)
     let slots = t.slots.slice_mut(0, 1u64 << slot_bits)
-    t.old.kept_ids = enter_lines(mut slots, slot_bits, t.old.hashes, t.old.kept)
+    t.old.kept_ids = enter_lines(mut slots, slot_bits, old_hashes, t.old.kept)
     // For each entry zero, or its id once a new line has asked for it.
     let shared: Vec<u32> = Vec.filled(t.old.kept.len() + 1, 0)
     t.count = ask_lines(t.slots.view_of()[..1u64 << slot_bits], slot_bits, t.old, mut shared, mut t.new)

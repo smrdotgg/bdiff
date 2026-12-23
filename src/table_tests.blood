@@ -31,13 +31,15 @@ test "lines get equal ids exactly when their bytes are equal" (seed: u64) {
         // Reading everything at once gives the same lines, and ids that differ only in their order.
         let whole = Table.new()
         provide { std.tasks.Tasks = std.tasks.PoolTasks } { whole.fill(a, 0, a.len(), b, 0, b.len(), 1 + r.below(900)) }
-        assert whole.old.starts == t.old.starts && whole.new.starts == t.new.starts
+        for (x, y) in [(whole.old.clone(), t.old.clone()), (whole.new.clone(), t.new.clone())] {
+            assert x.count == y.count && x.starts.view_of()[..x.count + 1].eq(y.starts.view_of()[..y.count + 1])
+        }
         assert whole.old.kept == t.old.kept && whole.new.kept == t.new.kept
         for i in 0..t.old.kept_ids.len() { assert whole.old.kept_ids[i].to_u64() < whole.ids() }
         t = move whole
         let la = slow_lines(a)
         let lb = slow_lines(b)
-        if a.len() > 0 { assert t.old.starts.len() == la.len() + 1 }
+        assert t.old.count == la.len()
         assert [i.to_u64() for i in t.old.kept] == slow_ids(la, lb)
         assert [i.to_u64() for i in t.new.kept] == slow_ids(lb, la)
         for i in 0..t.old.kept.len() {

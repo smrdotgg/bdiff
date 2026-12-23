@@ -242,5 +242,6 @@ priv fn gather(mut l: Lines, read: [Stretch], kept: [KeptLines], size: u64) {
         l.kept.append_copy(kept[i].lines)
         l.kept_ids.append_copy(kept[i].ids)
     }
+    l.count = l.starts.len()
     l.starts.push(size.to_u32())
 }

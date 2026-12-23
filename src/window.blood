@@ -61,8 +61,8 @@ pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Plac
             used = w.spans.len()
         }
     }
-    let old_lines = w.table.old.starts.len() - 1
-    let new_lines = w.table.new.starts.len() - 1
+    let old_lines = w.table.old.count
+    let new_lines = w.table.new.count
     let pen = Pen { x: 0, y: 0, unchanged: from.unchanged }
     if equal && used >= 2 * RECORD_SPANS { w.record_spans(from, used, mut pen, mut script) }
     else {

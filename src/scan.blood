@@ -1,0 +1,152 @@
+// Kernel: match_lines, next_line and prev_line compare and find newlines 32 bytes at a time.
+// Reference: src/scan_tests.blood#slow_match
+// Test: src/scan_tests.blood#match_lines agrees with the byte loop
+namespace bdiff
+
+/// Whole lines two texts share from a pair of line starts.
+@derive(Copy, Eq, Show)
+pub struct Common {
+    pub bytes: u64
+    pub lines: u64
+}
+
+/// Bytes `[0, n)` of `m` as a mask, for `n <= 32`.
+@inline(always)
+priv fn low_bits(n: u32) -> u32 {
+    if n >= 32 { 0xffff_ffff } else { (1u32 << n) - 1 }
+}
+
+/// How far `a[x..x_end]` and `b[y..y_end]` agree, rounded down to whole lines. A last line
+/// without a newline counts only when both ranges end with it.
+pub fn match_lines(a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64) -> Common
+    requires x <= x_end && x_end <= a.len && y <= y_end && y_end <= b.len
+{
+    let left_a = x_end - x
+    let left_b = y_end - y
+    let n = if left_a < left_b { left_a } else { left_b }
+    let i: u64 = 0
+    let lines: u64 = 0
+    let last: u64 = 0
+    while i + 128 <= n {
+        let a0 = std.simd.u8x32.load(a, x + i)
+        let a1 = std.simd.u8x32.load(a, x + i + 32)
+        let a2 = std.simd.u8x32.load(a, x + i + 64)
+        let a3 = std.simd.u8x32.load(a, x + i + 96)
+        let d = (a0 ^ std.simd.u8x32.load(b, y + i))
+            | (a1 ^ std.simd.u8x32.load(b, y + i + 32))
+            | (a2 ^ std.simd.u8x32.load(b, y + i + 64))
+            | (a3 ^ std.simd.u8x32.load(b, y + i + 96))
+        if (d != 0u8).bitmask() != 0 { break }
+        let lo = (a0 == '\n').bitmask().to_u64() | ((a1 == '\n').bitmask().to_u64() << 32)
+        let hi = (a2 == '\n').bitmask().to_u64() | ((a3 == '\n').bitmask().to_u64() << 32)
+        if hi != 0 {
+            last = i + 128 - hi.leading_zeros()
+        } else if lo != 0 {
+            last = i + 64 - lo.leading_zeros()
+        }
+        lines += lo.popcount() + hi.popcount()
+        i += 128
+    }
+    while i + 32 <= n {
+        let va = std.simd.u8x32.load(a, x + i)
+        let differ = (va != std.simd.u8x32.load(b, y + i)).bitmask()
+        let newline = (va == '\n').bitmask()
+        let kept = if differ == 0 { newline } else { newline & low_bits(differ.trailing_zeros()) }
+        if kept != 0 {
+            last = i + 32 - kept.leading_zeros().to_u64()
+            lines += kept.popcount().to_u64()
+        }
+        if differ != 0 { return Common { bytes: last, lines } }
+        i += 32
+    }
+    while i < n {
+        let c = a[x + i]
+        if c != b[y + i] { return Common { bytes: last, lines } }
+        i += 1
+        if c == '\n' {
+            last = i
+            lines += 1
+        }
+    }
+    if last < n && left_a == left_b {
+        last = n
+        lines += 1
+    }
+    Common { bytes: last, lines }
+}
+
+/// Bytes shared by the ends of `a[x..]` and `b[y..]`, cut so that both suffixes start a line.
+/// `x` and `y` are line starts.
+pub fn match_tail(a: [u8], x: u64, b: [u8], y: u64) -> u64
+    requires x <= a.len && y <= b.len
+{
+    let left_a = a.len - x
+    let left_b = b.len - y
+    let n = if left_a < left_b { left_a } else { left_b }
+    let i: u64 = 0
+    while i + 32 <= n {
+        let differ = (std.simd.u8x32.load(a, a.len - i - 32) != std.simd.u8x32.load(b, b.len - i - 32)).bitmask()
+        if differ != 0 {
+            i += differ.leading_zeros().to_u64()
+            break
+        }
+        i += 32
+    }
+    while i < n && a[a.len - i - 1] == b[b.len - i - 1] { i += 1 }
+    let starts_a = i == left_a || a[a.len - i - 1] == '\n'
+    let starts_b = i == left_b || b[b.len - i - 1] == '\n'
+    if starts_a && starts_b { return i }
+    a.len - next_line(a, a.len - i, a.len)
+}
+
+/// The start of the line after the one holding `at`, or `end` when it is the last.
+@inline
+pub fn next_line(d: [u8], at: u64, end: u64) -> u64
+    requires at <= end && end <= d.len
+{
+    let i = at
+    while i + 32 <= end {
+        let newline = (std.simd.u8x32.load(d, i) == '\n').bitmask()
+        if newline != 0 { return i + newline.trailing_zeros().to_u64() + 1 }
+        i += 32
+    }
+    while i < end {
+        if d[i] == '\n' { return i + 1 }
+        i += 1
+    }
+    end
+}
+
+/// The start of the line that ends at `at`, never before `from`. Both are line starts.
+pub fn prev_line(d: [u8], at: u64, from: u64) -> u64
+    requires from < at && at <= d.len
+{
+    let i = at - 1
+    while i >= from + 32 {
+        let newline = (std.simd.u8x32.load(d, i - 32) == '\n').bitmask()
+        if newline != 0 { return i - newline.leading_zeros().to_u64() }
+        i -= 32
+    }
+    while i > from {
+        if d[i - 1] == '\n' { return i }
+        i -= 1
+    }
+    from
+}
+
+/// Newlines in `d[from..to]`.
+pub fn count_newlines(d: [u8], from: u64, to: u64) -> u64
+    requires from <= to && to <= d.len
+{
+    let i = from
+    let n: u64 = 0
+    while i + 32 <= to {
+        n += (std.simd.u8x32.load(d, i) == '\n').bitmask().popcount().to_u64()
+        i += 32
+    }
+    while i < to {
+        if d[i] == '\n' { n += 1 }
+        i += 1
+    }
+    n
+}

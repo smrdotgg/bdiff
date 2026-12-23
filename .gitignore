@@ -1,0 +1,8 @@
+.blood/
+.toolchain/
+/build/
+/bench/corpus/
+/bench/rivals/
+/bench/out/
+*.profraw
+*.profdata

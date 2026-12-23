@@ -1,0 +1,78 @@
+namespace bdiff
+
+priv fn slow_match(a: [u8], x: u64, b: [u8], y: u64) -> Common {
+    let i: u64 = 0
+    let last: u64 = 0
+    let lines: u64 = 0
+    while x + i < a.len && y + i < b.len && a[x + i] == b[y + i] {
+        i += 1
+        if a[x + i - 1] == '\n' {
+            last = i
+            lines += 1
+        }
+    }
+    if last < i && x + i == a.len && y + i == b.len { return Common { bytes: i, lines: lines + 1 } }
+    Common { bytes: last, lines }
+}
+
+priv fn slow_tail(a: [u8], x: u64, b: [u8], y: u64) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 0
+    while i < a.len - x && i < b.len - y && a[a.len - i - 1] == b[b.len - i - 1] {
+        i += 1
+        let p = a.len - i
+        let q = b.len - i
+        if (p == x || a[p - 1] == '\n') && (q == y || b[q - 1] == '\n') { best = i }
+    }
+    best
+}
+
+/// Random text over a small alphabet, so lines repeat and newlines are common.
+priv fn noise(mut r: std.rand.Rng, max: u64, sparse: bool) -> Vec<u8> {
+    let n = r.below(max + 1)
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        let c = r.below(if sparse { 90 } else { 6 })
+        out.push(if c == 0 { '\n' } else { 'a' + (c % 3).to_u8() })
+    }
+    out
+}
+
+test "match_lines agrees with the byte loop" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for round in 0..200u64 {
+        let a = noise(mut r, 700, round % 2 == 0)
+        let b = a.clone()
+        if b.len() > 0 && round % 3 != 0 {
+            let at = r.below(b.len())
+            b[at] = if round % 5 == 0 { '\n' } else { 'z' }
+        }
+        if round % 7 == 0 { b.push('q') }
+        assert match_lines(a, 0, a.len(), b, 0, b.len()) == slow_match(a, 0, b, 0)
+        assert match_tail(a, 0, b, 0) == slow_tail(a, 0, b, 0)
+    }
+}
+
+test "line steps walk both ways" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for round in 0..50u64 {
+        let d = noise(mut r, 900, round % 2 == 0)
+        let starts: Vec<u64> = [0]
+        for i in 0..d.len() { if d[i] == '\n' && i + 1 < d.len() { starts.push(i + 1) } }
+        for i in 0..starts.len() {
+            let after = if i + 1 < starts.len() { starts[i + 1] } else { d.len() }
+            assert next_line(d, starts[i], d.len()) == after
+            if after > starts[i] { assert prev_line(d, after, 0) == starts[i] }
+        }
+        let newlines: u64 = 0
+        for c in d { if c == '\n' { newlines += 1 } }
+        assert count_newlines(d, 0, d.len()) == newlines
+    }
+}
+
+test "a last line without a newline matches only its twin" {
+    assert match_lines("a\nb", 0, 3, "a\nb", 0, 3) == Common { bytes: 3, lines: 2 }
+    assert match_lines("a\nb", 0, 3, "a\nb\n", 0, 4) == Common { bytes: 2, lines: 1 }
+    assert match_tail("x\nb", 0, "y\nb", 0) == 1
+    assert match_tail("xb\n", 0, "yb\n", 0) == 0
+}

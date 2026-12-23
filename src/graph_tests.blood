@@ -97,6 +97,31 @@ test "the bit table agrees with the search in both widths" (seed: u64) {
     }
 }
 
+test "a table in quarters gives the matches of one in rows" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let g = Graph.new()
+    for round in 0..24u64 {
+        let ids = [2u64, 40, 900, 4000][round % 4]
+        let n = if round % 3 == 0 { r.below(200) + 1 } else { r.below(2500) + 1 }
+        let m = r.below(300) + 1
+        // Long runs of one id fill whole words.
+        let same = round % 5 == 0
+        let xs = [(if same && i / 100 % 2 == 0 { 1 } else { r.below(ids) }).to_u32() for i in 0..n]
+        let ys = if round % 2 == 0 { random_ids(mut r, m, ids) } else { edited(mut r, std.slice.to_vec(xs.view_of()[..std.num.min(n, 400)]), ids, 9) }
+        if ys.len() == 0 { continue }
+        g.solve([], [], ids, .Myers)
+        widen(mut g.next_old, n, 0)
+        solve_rows(mut g, xs, ys, 0, n, 0, ys.len())
+        let rows = [(t.x0, t.x1, t.y0) for t in g.tasks]
+        g.tasks.clear()
+        solve_quarters(mut g, xs, ys, 0, n, 0, ys.len())
+        assert rows == [(t.x0, t.x1, t.y0) for t in g.tasks]
+        g.tasks.clear()
+        for c in g.in_old { assert c == 0 }
+        for c in g.in_new { assert c == 0 }
+    }
+}
+
 test "lines without an equal on the other side change nothing" (seed: u64) {
     let r = std.rand.seeded(seed)
     let g = Graph.new()

@@ -1,0 +1,170 @@
+// Kernel: four_rows moves a bit table four rows on, with four quarters of a row in the lanes of one vector.
+// Reference: src/graph.blood#solve_rows
+// Test: src/graph_tests.blood#a table in quarters gives the matches of one in rows
+namespace bdiff
+
+/// Old lines in one lane.
+priv const LANE: u64 = 32
+/// Words of a row before its first and behind its last. They only hand on what is carried.
+priv const PAD: u64 = 3
+/// Lines that wait in the table at once, because each lane is four rows behind the one before it.
+priv const WAITING: u64 = 16
+/// Stands for a line without a mask of its own.
+priv const NO_LINE: u32 = 0xffff_ffff
+
+/// A bit table for many old lines, whose rows are those of `solve_word`. A row is cut into quarters of `quarter`
+/// words, and lane `l` of a vector works on quarter `l` of the row that is `4 * l` rows above. So no lane
+/// waits for what another one carries. Within a block of four rows, each row is one word behind the
+/// row above, for the same reason. `rows[block * long + w + k][k][l]` holds word `w` of a quarter.
+pub struct Quarters {
+    /// Words of a quarter, and entries of a block.
+    pub quarter: u64
+    priv long: u64
+    priv rows: Vec<[[u32; 4]; 4]>
+    /// Where a line occurs among the old ones, one bit per old line. The first mask has none.
+    priv masks: Vec<[u32; 4]>
+    /// The last row that is finished.
+    priv last: Vec<[u32; 4]>
+}
+
+pub fn Quarters.new() -> Quarters { Quarters { quarter: 0, long: 0, rows: [], masks: [], last: [] } }
+
+/// Gets ready for `width` old and `height` new lines.
+pub fn Quarters.start(mut q: Quarters, width: u64, height: u64) {
+    q.quarter = (width + 4 * LANE - 1) / (4 * LANE)
+    q.long = q.quarter + PAD
+    let entries = ((height + 3) / 4 + 3) * q.long
+    if q.rows.len() < entries { q.rows = Vec.filled(entries, [[0; 4]; 4]) }
+    q.masks.clear()
+    for _ in 0..(WAITING + 5) * q.mask_len() { q.masks.push([0; 4]) }
+    q.last.clear()
+    for _ in 0..q.long + PAD { q.last.push([std.u32.MAX; 4]) }
+}
+
+/// Entries of one mask.
+@inline
+priv fn Quarters.mask_len(q: Quarters) -> u64 { q.quarter + 2 * PAD }
+
+/// Adds an empty mask and gives its number.
+priv fn Quarters.add_mask(mut q: Quarters) -> u64 {
+    let n = q.masks.len() / q.mask_len()
+    for _ in 0..q.mask_len() { q.masks.push([0; 4]) }
+    n
+}
+
+/// Turns the bit of old line `x` in a mask.
+@inline
+priv fn Quarters.turn_bit(mut q: Quarters, mask: u64, x: u64) {
+    let w = x / LANE
+    q.masks[mask * q.mask_len() + PAD + w % q.quarter][w / q.quarter] ^= 1u32 << (x % LANE).to_u32()
+}
+
+/// The next word of four rows. `carried` holds what goes on to the word after it in its top bits.
+@inline(always)
+@overflow(wrap)
+priv fn next_words(old: simd<u32, 4>, hits: simd<u32, 4>, mut carried: simd<u32, 4>) -> simd<u32, 4> {
+    let u = old & hits
+    let sum = old + u + (carried >> 31)
+    carried = u | (old & ~sum)
+    sum | (old & ~hits)
+}
+
+/// Each lane from another mask.
+@inline(always)
+priv fn from_masks(a: [[u32; 4]], b: [[u32; 4]], c: [[u32; 4]], d: [[u32; 4]], j: u64) -> simd<u32, 4> {
+    let even = std.simd.u32x4.from_array([1u32, 0, 1, 0]) == 1u32
+    let front = std.simd.u32x4.from_array([1u32, 1, 0, 0]) == 1u32
+    let ab = std.simd.u32x4.select(even, std.simd.u32x4.from_array(a[j]), std.simd.u32x4.from_array(b[j]))
+    let cd = std.simd.u32x4.select(even, std.simd.u32x4.from_array(c[j]), std.simd.u32x4.from_array(d[j]))
+    std.simd.u32x4.select(front, ab, cd)
+}
+
+/// Makes the next four rows. The mask for lane `l` of row `k` starts at `at[4 * k + l]`, which is `k` entries
+/// earlier than the first padding ends. `carried` goes on from the four rows before.
+@inline(never)
+@overflow(wrap)
+priv fn four_rows(mut last: [[u32; 4]], masks: [[u32; 4]], at: [u64; 16], mut rows: [[[u32; 4]; 4]], mut carried: [[u32; 4]; 4]) {
+    let n = rows.len
+    if last.len != n + PAD { return }
+    let (a0, b0, c0, d0) = (masks[at[0]..at[0] + n], masks[at[1]..at[1] + n], masks[at[2]..at[2] + n], masks[at[3]..at[3] + n])
+    let (a1, b1, c1, d1) = (masks[at[4]..at[4] + n], masks[at[5]..at[5] + n], masks[at[6]..at[6] + n], masks[at[7]..at[7] + n])
+    let (a2, b2, c2, d2) = (masks[at[8]..at[8] + n], masks[at[9]..at[9] + n], masks[at[10]..at[10] + n], masks[at[11]..at[11] + n])
+    let (a3, b3, c3, d3) = (masks[at[12]..at[12] + n], masks[at[13]..at[13] + n], masks[at[14]..at[14] + n], masks[at[15]..at[15] + n])
+    let ones = std.simd.u32x4.splat(std.u32.MAX)
+    let (above1, above2, above3) = (ones, ones, ones)
+    let k0 = std.simd.u32x4.from_array(carried[0])
+    let k1 = std.simd.u32x4.from_array(carried[1])
+    let k2 = std.simd.u32x4.from_array(carried[2])
+    let k3 = std.simd.u32x4.from_array(carried[3])
+    for j in 0..n {
+        let r0 = next_words(std.simd.u32x4.from_array(last[j + PAD]), from_masks(a0, b0, c0, d0, j), mut k0)
+        let r1 = next_words(above1, from_masks(a1, b1, c1, d1, j), mut k1)
+        let r2 = next_words(above2, from_masks(a2, b2, c2, d2, j), mut k2)
+        let r3 = next_words(above3, from_masks(a3, b3, c3, d3, j), mut k3)
+        rows[j] = [r0.to_array(), r1.to_array(), r2.to_array(), r3.to_array()]
+        last[j] = r3.to_array()
+        above1 = r0
+        above2 = r1
+        above3 = r2
+    }
+    carried = [k0.to_array(), k1.to_array(), k2.to_array(), k3.to_array()]
+}
+
+/// Fills the table for `new`, the ids of the new lines. `marks` leads from an id to the last place of it in the
+/// old ones, counted from one, and `before` from there to the one before. `counts` has how often each
+/// occurs, and is left with other values for ids that do.
+pub fn Quarters.fill(mut q: Quarters, new: [u32], marks: [u32], before: [u32], mut counts: [u32]) {
+    let least = std.num.max(4, q.quarter / 4).to_u32()
+    // The ids of the rows whose masks are only lent, by row.
+    let lent: [u32; 20] = [NO_LINE; 20]
+    let at: [u64; 16] = [PAD; 16]
+    let carried: [[u32; 4]; 4] = [[0; 4]; 4]
+    let blocks = (new.len + 3) / 4 + 3
+    for block in 0..blocks {
+        for k in 0..4u64 {
+            let y = 4 * block + k
+            let slot = y % (WAITING + 4)
+            if lent[slot] != NO_LINE {
+                // Every lane is done with this mask.
+                q.turn_all(1 + slot, marks[lent[slot].to_u64()], before)
+                lent[slot] = NO_LINE
+            }
+            let mask: u64 = 0
+            if y < new.len {
+                let id = new[y].to_u64()
+                let count = counts[id]
+                if count & MASKED != 0 { mask = (count & ~MASKED).to_u64() } else if count >= least {
+                    mask = q.add_mask()
+                    q.turn_all(mask, marks[id], before)
+                    counts[id] = MASKED | mask.to_u32()
+                } else if count > 0 {
+                    mask = 1 + slot
+                    q.turn_all(mask, marks[id], before)
+                    lent[slot] = new[y]
+                }
+            }
+            for l in [3u64, 2, 1] { at[4 * k + l] = at[4 * k + l - 1] }
+            at[4 * k] = mask * q.mask_len() + PAD - k
+            carried[k] = [0, carried[k][0], carried[k][1], carried[k][2]]
+        }
+        let last = q.last.view_of_mut()
+        let rows = q.rows.slice_mut(block * q.long, (block + 1) * q.long)
+        four_rows(mut last, q.masks, at, mut rows, mut carried)
+    }
+}
+
+/// Turns the bits of all places from `place` back.
+priv fn Quarters.turn_all(mut q: Quarters, mask: u64, place: u32, before: [u32]) {
+    let p = place
+    while p != 0 {
+        q.turn_bit(mask, p.to_u64() - 1)
+        p = before[p.to_u64() - 1]
+    }
+}
+
+/// Word `w` of a quarter in lane `l`, in the row of new line `y`, which counts from one.
+@inline(always)
+pub fn Quarters.word(q: Quarters, y: u64, w: u64, l: u64) -> u32 {
+    let row = y - 1 + 4 * l
+    q.rows[row / 4 * q.long + w + row % 4][row % 4][l]
+}

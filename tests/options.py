@@ -103,8 +103,13 @@ def random_regex(r, depth=0):
     for _ in range(r.choice([1, 1, 2, 3, 4])):
         k = r.random()
         if k < 0.15: text += r.choice(spots); continue
-        text += "\\(" + random_regex(r, depth + 1) + "\\)" if k < 0.4 and depth < 3 else r.choice(atoms)
-        if r.random() < 0.4: text += r.choice(["*", "*", "\\+", "\\?", "\\{2\\}", "\\{1,2\\}", "\\{0,1\\}", "\\{2,\\}", "\\{,1\\}", "**"])
+        piece = "\\(" + random_regex(r, depth + 1) + "\\)" if k < 0.4 and depth < 3 else r.choice(atoms)
+        text += piece
+        repeats = ["*", "*", "\\?", "\\{0,1\\}", "\\{,1\\}", "**"]
+        # The C library copies a group that has to match more than once, and then finds places in it that
+        # are not there: `\(.\(a\)*\b.\?\)\{2,\}` matches `_--`, but the same written out does not.
+        if not any(s in piece for s in spots[2:]): repeats += ["\\+", "\\{2\\}", "\\{1,2\\}", "\\{2,\\}"]
+        if r.random() < 0.4: text += r.choice(repeats)
     if r.random() < 0.2: text += "\\|" + random_regex(r, depth + 1)
     return text
 

@@ -1,7 +1,7 @@
 namespace bdiff
 
 /// Scripts take the version of `diff` from the first line, as its first number or its last word.
-pub const VERSION: str = "diff (bdiff, compatible with GNU diffutils) 3.10\nbdiff 0.2.0"
+pub const VERSION: str = "diff (bdiff, compatible with GNU diffutils) 3.10\nbdiff 0.3.0"
 
 pub const USAGE: str = """
     Compare FILES line by line.

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0
+
+Large files compare several times faster.
+
+- Large files are compared on all cores, and no longer only directories. The output does not depend on
+  how many there are, and `BLOOD_THREADS=1` keeps bdiff to one.
+- Equal files are recognised without mapping them.
+- Diffs of large files with moved blocks can differ from those of 0.2.0, and are often slightly shorter.
+- Some large comparisons take more memory than before, up to about 55 MB in the benchmarks.
+- `-E` treats a tab after a backspace or a carriage return as GNU diff does.
+- A second `^` in a regular expression, as in `^^a`, stands for itself, as in GNU diff.
+
+Install or update with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/bdiff/main/install.sh | sh
+```
+
 ## 0.2.0
 
 bdiff can now take the place of GNU diff.

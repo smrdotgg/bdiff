@@ -154,12 +154,12 @@ test "pages are equal exactly when all bytes are" (seed: u64) {
             a.push(c)
             b.push(c)
         }
-        assert equal_pages(a.view_of()[x..], b.view_of()[y..])
+        for many in [false, true] { assert equal_pages(a.view_of()[x..], b.view_of()[y..], many) }
         if d.len() == 0 { continue }
         for _ in 0..20u64 {
             let at = r.below(d.len())
             b[y + at] ^= 1u8 << r.below(8).to_u8()
-            assert !equal_pages(a.view_of()[x..], b.view_of()[y..])
+            for many in [false, true] { assert !equal_pages(a.view_of()[x..], b.view_of()[y..], many) }
             b[y + at] = d[at]
         }
     }

@@ -271,7 +271,7 @@ priv fn equal_by(way: Way, f: std.os.Fd, g: std.os.Fd, mut room: PagedPair, from
     if way is .Copy { return equal_copies(Files { a: f.borrow().raw_fd(), b: g.borrow().raw_fd() }, mut room, from, to) }
     let x = try f.borrow().mmap_ro_fd_at(from, to - from)
     let y = try g.borrow().mmap_ro_fd_at(from, to - from)
-    let equal = x is .Ok(a) && y is .Ok(b) && (if way is .Pages { std.bytes.eq(a.view_of(), b.view_of()) } else { equal_pages(a.view_of(), b.view_of()) })
+    let equal = x is .Ok(a) && y is .Ok(b) && equal_pages(a.view_of(), b.view_of(), way is .ManyPages)
     if move x is .Ok(a) { let _ = try a.close() }
     if move y is .Ok(b) { let _ = try b.close() }
     equal

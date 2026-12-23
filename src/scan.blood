@@ -88,28 +88,50 @@ priv fn equal_blocks(a: [u8], x: u64, b: [u8], y: u64, n: u64, mut lines: u64) -
 priv const PAGES_BYTES: u64 = 16_384
 priv const PAGE_BYTES: u64 = 4096
 
-/// Whether `a` and `b`, which are equally long, are equal. It goes through four pages at the same time: a processor
-/// fetches bytes ahead only as far as the page goes, and some have more of them ready then.
-pub fn equal_pages(a: [u8], b: [u8]) -> bool
+/// Whether `a` and `b`, which are equally long, are equal. With `many` it goes through four pages at the same time:
+/// a processor fetches bytes ahead only as far as the page goes, and some have more of them ready then.
+pub fn equal_pages(a: [u8], b: [u8], many: bool) -> bool
     requires a.len == b.len
 {
     let i: u64 = 0
     while i + PAGES_BYTES <= a.len && i + PAGES_BYTES <= b.len {
-        if !equal_side_by_side(a, b, i) { return false }
+        if !(if many { equal_side_by_side(a, b, i) } else { equal_in_order(a, b, i) }) { return false }
         i += PAGES_BYTES
     }
     std.bytes.eq(a[i..], b[i..])
 }
 
-/// The bits in which 64 bytes at `i` differ.
+/// The bits in which 128 bytes at `i` differ.
 @inline(always)
 @overflow(wrap)
-priv fn unlike_64(p: [u8], q: [u8], i: u64) -> simd<u8, 32> {
-    (std.simd.u8x32.load(p, i) ^ std.simd.u8x32.load(q, i)) | (std.simd.u8x32.load(p, i + 32) ^ std.simd.u8x32.load(q, i + 32))
+priv fn unlike_128(p: [u8], q: [u8], i: u64) -> simd<u8, 32> {
+    let front = (std.simd.u8x32.load(p, i) ^ std.simd.u8x32.load(q, i)) | (std.simd.u8x32.load(p, i + 32) ^ std.simd.u8x32.load(q, i + 32))
+    let back = (std.simd.u8x32.load(p, i + 64) ^ std.simd.u8x32.load(q, i + 64)) | (std.simd.u8x32.load(p, i + 96) ^ std.simd.u8x32.load(q, i + 96))
+    front | back
 }
 
-/// Whether the `PAGES_BYTES` at `at` are equal. Each page is a slice whose length the compiler knows, so that it checks
-/// no bounds in the loop.
+/// Whether a bit is set. The compiler would make a comparison of vectors out of each XOR for `bits != 0`.
+@inline(always)
+priv fn is_set(bits: simd<u8, 32>) -> bool {
+    let w = bits.to_array()
+    (std.bytes.load_u64_le(w, 0) | std.bytes.load_u64_le(w, 8) | std.bytes.load_u64_le(w, 16) | std.bytes.load_u64_le(w, 24)) != 0
+}
+
+/// Whether the `PAGES_BYTES` at `at` are equal. The fewer branches there are, the further ahead a processor reads,
+/// so there is one for 512 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn equal_in_order(a: [u8], b: [u8], at: u64) -> bool {
+    let (p, q) = (a[at..at + PAGES_BYTES], b[at..at + PAGES_BYTES])
+    let i: u64 = 0
+    while i < PAGES_BYTES {
+        if is_set(unlike_128(p, q, i) | unlike_128(p, q, i + 128) | unlike_128(p, q, i + 256) | unlike_128(p, q, i + 384)) { return false }
+        i += 512
+    }
+    true
+}
+
+/// The same with a slice for each page, whose length the compiler knows, so that it checks no bounds in the loop.
 @inline(always)
 @overflow(wrap)
 priv fn equal_side_by_side(a: [u8], b: [u8], at: u64) -> bool {
@@ -119,10 +141,8 @@ priv fn equal_side_by_side(a: [u8], b: [u8], at: u64) -> bool {
     let (p3, q3) = (page(a, at + 3 * PAGE_BYTES), page(b, at + 3 * PAGE_BYTES))
     let i: u64 = 0
     while i < PAGE_BYTES {
-        let front = unlike_64(p0, q0, i) | unlike_64(p1, q1, i)
-        let back = unlike_64(p2, q2, i) | unlike_64(p3, q3, i)
-        if ((front | back) != 0u8).bitmask() != 0 { return false }
-        i += 64
+        if is_set(unlike_128(p0, q0, i) | unlike_128(p1, q1, i) | unlike_128(p2, q2, i) | unlike_128(p3, q3, i)) { return false }
+        i += 128
     }
     true
 }

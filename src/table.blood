@@ -69,7 +69,7 @@ pub struct Lines {
     pub kept_ids: Vec<u32>
 }
 
-priv fn Lines.new() -> Lines { Lines { starts: [], ids: [], kept: [], kept_ids: [] } }
+pub fn Lines.new() -> Lines { Lines { starts: [], ids: [], kept: [], kept_ids: [] } }
 
 /// Bits of `Table.seen`: which files the line occurs in.
 priv const IN_OLD: u8 = 1

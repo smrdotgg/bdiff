@@ -165,6 +165,44 @@ pub fn read_pieces(a: Side, b: Side, bytes_only: bool, text: bool, mut x: std.by
     }
 }
 
+/// Bytes at the start that show most differences between files of the same length.
+priv const FIRST_LOOK: u64 = 65_536
+/// Bytes of a file that a task reads at a time.
+priv const PIECE_BYTES: u64 = 262_144
+/// Files at least this large are read by several tasks to see whether they are equal.
+pub const SHARED_FROM: u64 = 1_048_576
+
+/// Whether two files of `size` bytes are equal. It reads them with several tasks and stops at the first
+/// difference. If one cannot be read, they do not count as equal.
+pub fn equal_files(a: Side, b: Side, size: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let x = try std.os.open_bytes(a.path.view_of(), std.os.O_RDONLY, 0)
+    let y = try std.os.open_bytes(b.path.view_of(), std.os.O_RDONLY, 0)
+    let equal = x is .Ok(f) && y is .Ok(g) && equal_open(Files { a: f.borrow().raw_fd(), b: g.borrow().raw_fd() }, size)
+    if move x is .Ok(f) { std.os.close_quiet(move f) }
+    if move y is .Ok(g) { std.os.close_quiet(move g) }
+    equal
+}
+
+priv fn equal_open(files: Files, size: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let (p, q) = (std.bytes.Bytes.zeroed(FIRST_LOOK), std.bytes.Bytes.zeroed(FIRST_LOOK))
+    if !equal_piece(files, mut p, mut q, 0, std.num.min(size, FIRST_LOOK)) { return false }
+    let next = std.sync.Atomic.new(0u64)
+    let differ = std.sync.Atomic.new(0u64)
+    std.tasks.parallel_for(std.num.min(std.tasks.Tasks.width(), size / PIECE_BYTES + 1), { _ =>
+        let (mine, other) = (std.bytes.Bytes.zeroed(PIECE_BYTES), std.bytes.Bytes.zeroed(PIECE_BYTES))
+        while differ.load(.Relaxed) == 0 {
+            let at = next.fetch_add(PIECE_BYTES, .Relaxed)
+            if at >= size { break }
+            if !equal_piece(files, mut mine, mut other, at, std.num.min(size - at, PIECE_BYTES)) { differ.store(1, .Relaxed) }
+        }
+    })
+    differ.load(.Relaxed) == 0
+}
+
+priv fn equal_piece(files: Files, mut p: std.bytes.Bytes, mut q: std.bytes.Bytes, at: u64, len: u64) -> bool needs { std.os.Libc } {
+    read_at(files.a, mut p.slice_mut(0, len), at) && read_at(files.b, mut q.slice_mut(0, len), at) && std.bytes.eq(p.view_of()[0..len], q.view_of()[0..len])
+}
+
 /// Whether both sides are the same file on disk.
 pub fn same_file(a: Side, b: Side) -> bool {
     if a.info is .Some(x) && b.info is .Some(y) {

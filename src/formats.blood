@@ -22,7 +22,7 @@ pub struct Change {
 }
 
 /// Where a walk over the changes of a script stands.
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub struct Walk {
     i: u64 = 0
     j: u64 = 0
@@ -61,6 +61,38 @@ pub fn Walk.step(mut at: Walk, script: Script) -> Option<Change> {
         end: r.at + r.bytes, unchanged: r.unchanged,
     }
     .Some(found)
+}
+
+pub fn Walk.is_at(at: Walk, other: Walk) -> bool { at.i == other.i && at.j == other.j }
+
+/// Where a walk stands at the start, before every `every` runs of the old file, and at the end.
+pub fn Script.walks(s: Script, every: u64) -> Vec<Walk> {
+    let walks: Vec<Walk> = [Walk {}]
+    let at = Walk {}
+    while at.i < s.old.len() || at.j < s.new.len() {
+        let stop = if at.i + every < s.old.len() { s.old[at.i + every].unchanged } else { std.u64.MAX }
+        while at.i < s.old.len() && s.old[at.i].unchanged < stop {
+            at.old_bytes += s.old[at.i].bytes
+            at.old_lines += s.old[at.i].count
+            at.i += 1
+        }
+        while at.j < s.new.len() && s.new[at.j].unchanged < stop {
+            at.new_bytes += s.new[at.j].bytes
+            at.new_lines += s.new[at.j].count
+            at.j += 1
+        }
+        // The last change may be in either file, or in both.
+        let in_old = if at.i > 0 { s.old[at.i - 1] } else { Run { unchanged: 0, count: 0, at: 0, bytes: 0 } }
+        at.end = in_old.at + in_old.bytes
+        at.unchanged = in_old.unchanged
+        if at.j > 0 && (at.i == 0 || s.new[at.j - 1].unchanged > in_old.unchanged) {
+            let in_new = s.new[at.j - 1]
+            at.end = in_new.at + at.old_bytes - (at.new_bytes - in_new.bytes)
+            at.unchanged = in_new.unchanged
+        }
+        walks.push(at)
+    }
+    walks
 }
 
 /// Walks a script change by change.

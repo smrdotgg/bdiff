@@ -6,6 +6,8 @@ priv const SLICE_BYTES: u64 = 262_144
 priv const CHANGE_BYTES: u64 = 64
 /// Cuts made at the same time, so that a slow reader does not leave all of the output in memory.
 priv const WAVE: u64 = 128
+/// The same for output that `can_place`.
+priv const PLACED_WAVE: u64 = 48
 
 /// Changes that can be written without the rest: `changes` of them from `at` on. Of a long change this is
 /// only the part between the bytes `from` and `to` of the lines it shows.
@@ -38,13 +40,25 @@ priv fn line_from(d: [u8], at: u64, bytes: u64, n: u64) -> u64 {
 @derive(Copy)
 pub enum Shape { Lines, Hunks }
 
+/// Changes in the old file that one task cuts into slices.
+priv const CUT_RUNS: u64 = 4096
+
 /// Cuts a script into parts of about equal length.
-priv fn Job.slices(j: Job, shape: Shape) -> Vec<Slice> {
+priv fn Job.slices(j: Job, shape: Shape) -> Vec<Slice> needs { std.tasks.Tasks } {
+    let stops = j.script.walks(CUT_RUNS)
+    let made = std.tasks.par_map_dynamic([i for i in 1..stops.len()], 1, { i => j.slices_between(shape, stops[i - 1], stops[i]) })
     let slices: Vec<Slice> = []
-    let at = Walk {}
+    for some in made { slices.append_copy(some) }
+    slices
+}
+
+/// `slices` for the changes from one walk to a later one.
+priv fn Job.slices_between(j: Job, shape: Shape, from: Walk, to: Walk) -> Vec<Slice> {
+    let slices: Vec<Slice> = []
+    let at = from
     let slice = Slice { at, changes: 0 }
     let size: u64 = 0
-    loop {
+    while !at.is_at(to) {
         let before = at
         let .Some(c) = at.step(j.script) else { break }
         let bytes = c.old.bytes + c.new.bytes
@@ -93,28 +107,36 @@ pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, s
         write_slice(j, shape, all, mut out)?
         return
     }
-    let like = Out.holding(out)
-    let placed = can_place(out)
     let done: u64 = 0
+    if can_place(out) {
+        // The texts of a wave go where those of the last one were, because new memory costs time.
+        let texts = [Out.holding(out) for _ in 0..std.num.min(PLACED_WAVE, slices.len())]
+        while done < slices.len() {
+            let wave = slices[done..std.num.min(done + PLACED_WAVE, slices.len())]
+            texts.truncate(wave.len)
+            std.tasks.par_for_chunks_mut(mut texts, 1, { i, mut text =>
+                text[0].buf.clear()
+                make_slice(j, shape, wave[i], mut text[0])
+            })
+            write_placed(texts, mut out)?
+            done += wave.len
+        }
+        return
+    }
+    let like = Out.holding(out)
     while done < slices.len() {
         let wave = slices[done..std.num.min(done + WAVE, slices.len())]
-        if placed {
-            write_placed(std.tasks.par_map_dynamic(wave, 1, { s => make_slice(j, shape, s, like) }), mut out)?
-        } else {
-            let turns = Turns.open(wave.len, mut out)
-            std.tasks.parallel_for(std.num.min(tasks, wave.len), { _ => write_shares(j, shape, wave, turns, like) })
-            let _ = turns.close(mut out)?
-        }
+        let turns = Turns.open(wave.len, mut out)
+        std.tasks.parallel_for(std.num.min(tasks, wave.len), { _ => write_shares(j, shape, wave, turns, like) })
+        let _ = turns.close(mut out)?
         done += wave.len
     }
 }
 
-priv fn make_slice(j: Job, shape: Shape, slice: Slice, like: Out) -> Out needs { std.sys.Stdio } {
-    let made = Out.holding(like)
+priv fn make_slice(j: Job, shape: Shape, slice: Slice, mut made: Out) needs { std.sys.Stdio } {
     made.buf.reserve(SLICE_BYTES + SLICE_BYTES / 4)
     // Nothing is written yet, so nothing can go wrong.
     let _ = try write_slice(j, shape, slice, mut made)
-    made
 }
 
 /// Writes slices of a wave until there are none left.
@@ -122,7 +144,9 @@ priv fn write_shares(j: Job, shape: Shape, wave: [Slice], turns: Turns, like: Ou
     loop {
         let (i, end) = turns.claim(1)
         if i == end { return }
-        let _ = turns.give(i, Share { out: make_slice(j, shape, wave[i], like) })
+        let made = Out.holding(like)
+        make_slice(j, shape, wave[i], mut made)
+        let _ = turns.give(i, Share { out: move made })
     }
 }
 

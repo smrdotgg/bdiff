@@ -41,8 +41,11 @@ pub fn Script.append(mut s: Script, more: Script, unchanged: u64) {
 }
 
 priv fn append_runs(mut runs: Vec<Run>, more: Vec<Run>, unchanged: u64) {
+    if more.len() == 0 { return }
     runs.reserve(more.len())
-    for r in more { add_run(mut runs, Run { unchanged: r.unchanged + unchanged, ..r }) }
+    // Only the first can continue a run.
+    add_run(mut runs, Run { unchanged: more[0].unchanged + unchanged, ..more[0] })
+    for r in more.view_of()[1..] { runs.push(Run { unchanged: r.unchanged + unchanged, ..r }) }
 }
 
 /// Bytes in `runs`.

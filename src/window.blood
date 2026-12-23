@@ -12,9 +12,11 @@ pub struct Window {
     priv table: Table
     priv graph: Graph
     priv spans: Vec<Span>
+    priv alone: bool
 }
 
-pub fn Window.new() -> Window { Window { table: Table.new(), graph: Graph.new(), spans: [] } }
+/// `alone` says that no other task fills a window at the same time.
+pub fn Window.new(alone: bool) -> Window { Window { table: Table.new(), graph: Graph.new(), spans: [], alone } }
 
 /// The end of a window of about `size` bytes from `at`, on a line boundary. It takes the rest too if
 /// that is no longer than the window, which saves a round.
@@ -26,6 +28,10 @@ pub fn window_end(d: [u8], at: u64, end: u64, size: u64) -> u64 {
 priv const BULK_FROM: u64 = 1_048_576
 /// Bytes that one of them reads at a time.
 priv const STRETCH: u64 = 262_144
+/// Matching lines that one task looks at.
+priv const LOOK_LINES: u64 = 16_384
+/// Spans that one task records.
+priv const RECORD_SPANS: u64 = 4096
 
 /// Compares both files as far as `a_to` and `b_to` by hashed lines, records what that settles and
 /// moves `from`. With `more`, the window grows from the last call instead of starting over. A window
@@ -35,15 +41,14 @@ priv const STRETCH: u64 = 262_144
 pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Place, a_to: u64, b_to: u64, more: bool, method: Method, force: bool) -> bool needs { std.tasks.Tasks } {
     let whole = a_to == t.a_end && b_to == t.b_end
     // Windows only grow, so one that the table keeps for more never follows a large one.
-    if a_to - from.x + b_to - from.y >= BULK_FROM {
+    if a_to - from.x + b_to - from.y >= (if w.alone { BULK_FROM } else { 8 * BULK_FROM }) {
         w.table.fill(t.a, from.x, a_to, t.b, from.y, b_to, STRETCH)
     } else {
         if !more { w.table.clear() }
         w.table.grow(t.a, from.x, a_to, t.b, from.y, b_to, whole)
     }
     w.graph.solve(w.table.old.kept_ids, w.table.new.kept_ids, w.table.ids(), method)
-    w.spans.clear()
-    line_spans(w.graph.matches, w.table.old.kept, w.table.new.kept, mut w.spans)
+    let equal = w.join_lines(t, from)
     let used = w.spans.len()
     if !whole {
         while used > 0 && !is_anchor(t.a, from.x, w.table.old.starts, w.spans[used - 1]) { used -= 1 }
@@ -55,9 +60,12 @@ pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Plac
     let old_lines = w.table.old.starts.len() - 1
     let new_lines = w.table.new.starts.len() - 1
     let pen = Pen { x: 0, y: 0, unchanged: from.unchanged }
-    for i in 0..used {
-        let s = w.spans[i]
-        keep_equal(t, w.table.old.starts, w.table.new.starts, from, s, mut pen, mut script)
+    if equal && used >= 2 * RECORD_SPANS { w.record_spans(from, used, mut pen, mut script) }
+    else {
+        for i in 0..used {
+            let s = w.spans[i]
+            keep_equal(t, w.table.old.starts, w.table.new.starts, from, s, equal, mut pen, mut script)
+        }
     }
     if whole || (force && used == w.spans.len()) {
         change_to(w.table.old.starts, w.table.new.starts, from, old_lines, new_lines, mut pen, mut script)
@@ -66,6 +74,54 @@ pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Plac
     from.y += w.table.new.starts[pen.y].to_u64()
     from.unchanged = pen.unchanged
     true
+}
+
+/// Turns the matches between kept lines into spans, and says whether their bytes are known to be equal.
+priv fn Window.join_lines(mut w: Window, t: Texts, from: Place) -> bool needs { std.tasks.Tasks } {
+    w.spans.clear()
+    let lines: u64 = 0
+    for m in w.graph.matches { lines += m.len.to_u64() }
+    if lines < 2 * LOOK_LINES || !w.alone {
+        line_spans(w.graph.matches, w.table.old.kept, w.table.new.kept, mut w.spans)
+        return false
+    }
+    // Parts of the matches with about as many lines each.
+    let parts: Vec<Vec<Match>> = [[]]
+    let room = LOOK_LINES
+    for m in w.graph.matches {
+        let rest = m
+        while rest.len > 0 {
+            let n = std.num.min(rest.len.to_u64(), room).to_u32()
+            parts[parts.len() - 1].push(Match { x: rest.x, y: rest.y, len: n })
+            rest = Match { x: rest.x + n, y: rest.y + n, len: rest.len - n }
+            room -= n.to_u64()
+            if room == 0 {
+                parts.push([])
+                room = LOOK_LINES
+            }
+        }
+    }
+    let (old, new) = (w.table.old.kept.view_of(), w.table.new.kept.view_of())
+    let (old_starts, new_starts) = (w.table.old.starts.view_of(), w.table.new.starts.view_of())
+    let made = std.tasks.par_map_dynamic(parts, 1, { part =>
+        let spans: Vec<Span> = []
+        line_spans(part, old, new, mut spans)
+        let equal = true
+        for s in spans { equal = equal && is_equal(t, old_starts, new_starts, from, s) }
+        (move spans, equal)
+    })
+    let all_equal = true
+    for (spans, equal) in made {
+        all_equal = all_equal && equal
+        let skip: u64 = 0
+        let n = w.spans.len()
+        if n > 0 && spans.len() > 0 && w.spans[n - 1].x + w.spans[n - 1].len == spans[0].x && w.spans[n - 1].y + w.spans[n - 1].len == spans[0].y {
+            w.spans[n - 1].len += spans[0].len
+            skip = 1
+        }
+        w.spans.append_copy(std.slice.to_vec(spans.view_of()[skip..]))
+    }
+    all_equal
 }
 
 /// Turns matches between kept lines into runs of neighbouring lines. A dropped line in either file
@@ -92,6 +148,27 @@ priv fn is_anchor(a: [u8], base: u64, starts: [u32], s: Span) -> bool {
         && !repeats(a, base + starts[s.x.to_u64()].to_u64(), base + starts[(s.x + s.len).to_u64()].to_u64())
 }
 
+/// Records the first `used` spans, whose bytes are equal, with several tasks.
+priv fn Window.record_spans(w: Window, from: Place, used: u64, mut pen: Pen, mut script: Script) needs { std.tasks.Tasks } {
+    let (spans, old, new) = (w.spans.view_of(), w.table.old.starts.view_of(), w.table.new.starts.view_of())
+    let parts = std.tasks.par_map_dynamic([i for i in 0..(used + RECORD_SPANS - 1) / RECORD_SPANS], 1, { i =>
+        let first = i * RECORD_SPANS
+        let last = if first > 0 { spans[first - 1] } else { Span { x: 0, y: 0, len: 0 } }
+        let own = Pen { x: (last.x + last.len).to_u64(), y: (last.y + last.len).to_u64(), unchanged: 0 }
+        let made = Script.new()
+        for s in spans[first..std.num.min(first + RECORD_SPANS, used)] {
+            change_to(old, new, from, s.x.to_u64(), s.y.to_u64(), mut own, mut made)
+            let len = s.len.to_u64()
+            own = Pen { x: own.x + len, y: own.y + len, unchanged: own.unchanged + len }
+        }
+        (move made, own)
+    })
+    for (made, own) in parts {
+        script.append(made, pen.unchanged)
+        pen = Pen { unchanged: pen.unchanged + own.unchanged, ..own }
+    }
+}
+
 /// How far the window has been written to the script, in lines from its start.
 @derive(Copy)
 priv struct Pen { x: u64, y: u64, unchanged: u64 }
@@ -116,19 +193,25 @@ priv fn change_to(old: [u32], new: [u32], from: Place, x: u64, y: u64, mut pen: 
     }
 }
 
-/// Records `s` as unchanged after comparing its bytes. Lines that only share a hash stay changed.
-priv fn keep_equal(t: Texts, old: [u32], new: [u32], from: Place, s: Span, mut pen: Pen, mut script: Script) {
+/// Whether the lines of `s` have the same bytes in both files.
+priv fn is_equal(t: Texts, old: [u32], new: [u32], from: Place, s: Span) -> bool {
     let (x, y, len) = (s.x.to_u64(), s.y.to_u64(), s.len.to_u64())
-    let same = std.bytes.eq(
+    std.bytes.eq(
         t.a[from.x + old[x].to_u64()..from.x + old[x + len].to_u64()],
         t.b[from.y + new[y].to_u64()..from.y + new[y + len].to_u64()],
     )
-    if same {
+}
+
+/// Records `s` as unchanged after comparing its bytes, unless they are `known` to be equal. Lines that only
+/// share a hash stay changed.
+priv fn keep_equal(t: Texts, old: [u32], new: [u32], from: Place, s: Span, known: bool, mut pen: Pen, mut script: Script) {
+    let (x, y, len) = (s.x.to_u64(), s.y.to_u64(), s.len.to_u64())
+    if known || is_equal(t, old, new, from, s) {
         change_to(old, new, from, x, y, mut pen, mut script)
         pen.x += len
         pen.y += len
         pen.unchanged += len
     } else if len > 1 {
-        for i in 0..s.len { keep_equal(t, old, new, from, Span { x: s.x + i, y: s.y + i, len: 1 }, mut pen, mut script) }
+        for i in 0..s.len { keep_equal(t, old, new, from, Span { x: s.x + i, y: s.y + i, len: 1 }, false, mut pen, mut script) }
     }
 }

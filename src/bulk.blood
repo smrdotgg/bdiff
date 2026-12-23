@@ -85,8 +85,13 @@ pub fn Table.fill(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from
         keep_lines(read[i], first, places.view_of()[i * GROUPS..(i + 1) * GROUPS], joined, bases)
     })
     t.count = count.to_u64()
-    gather(mut t.old, read.view_of()[..old_cuts], kept.view_of()[..old_cuts], a_to - a_from)
-    gather(mut t.new, read.view_of()[old_cuts..], kept.view_of()[old_cuts..], b_to - b_from)
+    let both: Vec<Lines> = [std.mem.replace(mut t.old, Lines.new()), std.mem.replace(mut t.new, Lines.new())]
+    std.tasks.par_for_chunks_mut(mut both, 1, { i, mut l =>
+        if i == 0 { gather(mut l[0], read.view_of()[..old_cuts], kept.view_of()[..old_cuts], a_to - a_from) }
+        else { gather(mut l[0], read.view_of()[old_cuts..], kept.view_of()[old_cuts..], b_to - b_from) }
+    })
+    t.new = both.pop() ?? Lines.new()
+    t.old = both.pop() ?? Lines.new()
 }
 
 /// Reads the lines that start in the `stretch` bytes at `from` of the window `d[base..end]`.

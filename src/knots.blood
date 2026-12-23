@@ -20,7 +20,8 @@ priv const PLACES: u64 = 4
 /// Lines tried at each place, and matches of the probe looked at for each.
 priv const TRIES: u64 = 2
 priv const HITS: u64 = 16
-/// Bytes of a file that a task reads at a time.
+/// Bytes of a file that a task reads at a time, at first and then.
+priv const FIRST_READ: u64 = 65_536
 priv const READ_SIZE: u64 = 262_144
 
 /// Two line starts from which both files go on with the same lines for a while. `shared` is all that
@@ -101,7 +102,7 @@ priv fn find_line(b: [u8], p: [u8], lo: u64, hi: u64) -> Option<u64> {
 priv fn find_knot(a: [u8], b: [u8], from: u64, to: u64, ahead: i64, widely: bool) -> Option<Knot> {
     let at = from
     let ends = b.len.to_i64() - a.len.to_i64()
-    for _ in 0..TRIES {
+    for t in 0..TRIES {
         let x = next_line(a, at - 1, a.len)
         if x >= to || x + PROBE > a.len { return .None }
         let p = a[x - 1..std.num.min(x + TRIAL, a.len)]
@@ -116,7 +117,7 @@ priv fn find_knot(a: [u8], b: [u8], from: u64, to: u64, ahead: i64, widely: bool
             let y = std.num.max(x.to_i64() + ahead, 0).to_u64()
             found = find_line(b, p, y.saturating_sub(CLOSE), y + CLOSE)
         }
-        if found is .None && widely {
+        if found is .None && widely && t == 0 {
             // Everything between the two, or else what is near to them.
             let other = std.num.max(x.to_i64() + ends, 0).to_u64()
             let (low, high) = (std.num.min(x, other), std.num.max(x, other))
@@ -147,10 +148,11 @@ priv fn Bench.match_far(mut r: Bench, a: [u8], x: u64, x_end: u64, b: [u8], y: u
             r.a = std.bytes.Bytes.zeroed(READ_SIZE)
             r.b = std.bytes.Bytes.zeroed(READ_SIZE)
         }
+        let size = FIRST_READ
         loop {
             let (i, j) = (x + done.bytes, y + done.bytes)
-            let i_len = std.num.min(READ_SIZE, x_end - i)
-            let j_len = std.num.min(READ_SIZE, y_end - j)
+            let i_len = std.num.min(size, x_end - i)
+            let j_len = std.num.min(size, y_end - j)
             if !read_at(f.a, mut r.a.slice_mut(0, i_len), i) || !read_at(f.b, mut r.b.slice_mut(0, j_len), j) { break }
             let last = i + i_len == x_end || j + j_len == y_end
             // A line that only the size cuts off does not count, thanks to one byte less on one side.
@@ -162,6 +164,7 @@ priv fn Bench.match_far(mut r: Bench, a: [u8], x: u64, x_end: u64, b: [u8], y: u
             if last || !std.bytes.eq(p[m.bytes..j_len], q[m.bytes..j_len]) { return done }
             // The rest of a very long line.
             if m.bytes == 0 { break }
+            size = READ_SIZE
         }
     }
     let m = match_lines(a, x + done.bytes, x_end, b, y + done.bytes, y_end)
@@ -169,7 +172,7 @@ priv fn Bench.match_far(mut r: Bench, a: [u8], x: u64, x_end: u64, b: [u8], y: u
 }
 
 /// Fills `buf` from byte `at` of a file, if it can.
-priv fn read_at(fd: i32, mut buf: [u8], at: u64) -> bool needs { std.os.Libc } {
+pub fn read_at(fd: i32, mut buf: [u8], at: u64) -> bool needs { std.os.Libc } {
     let got = try std.os.Libc.pread(fd, mut buf, at.to_i64())
     got is .Ok(n) && n == buf.len.to_i64()
 }
@@ -215,45 +218,77 @@ priv fn in_order(found: Vec<Knot>) -> Vec<Knot> {
 
 priv const NO_KNOT: u64 = std.u64.MAX
 
+/// Of the parts of the old file, one in so many is looked at first.
+priv const SAMPLE: u64 = 8
+
 /// Knots after each `every` bytes of the old file, as far as there are any and no other knot shares that part.
-/// Each holds what it shares before the part of the next task.
+/// Each holds what it shares before the part of the next task. If the first parts have none, the rest is
+/// left out.
 priv fn find_all(a: [u8], b: [u8], every: u64, files: Option<Files>) -> Vec<Knot> needs { std.tasks.Tasks, std.os.Libc } {
     let count = std.num.max(a.len / every, 1) - 1
-    let next = std.sync.Atomic.new(0u64)
-    let parts = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), count / PLACES + 1), { _ =>
-        let bench = Bench { files, a: std.bytes.Bytes.new(), b: std.bytes.Bytes.new() }
-        let mine: Vec<(u64, Vec<Knot>)> = []
-        loop {
-            let from = next.fetch_add(PLACES, .Relaxed)
-            if from >= count { break }
-            let to = std.num.min(from + PLACES, count)
-            let end = if to == count { a.len } else { next_line(a, (to + 1) * every - 1, a.len) }
-            let knots: Vec<Knot> = []
-            let (ahead, missed, short): (i64, u64, u64) = (0, 0, 0)
-            let i = from
-            // Where changes are that dense, more knots help nobody.
-            while i < to && short < 2 {
-                i += 1
-                let .Some(k) = find_knot(a, b, i * every, (i + 1) * every, ahead, missed == 0) else {
-                    missed += 1
-                    continue
-                }
-                missed = 0
-                ahead = k.y.to_i64() - k.x.to_i64()
-                k.shared = bench.match_far(a, k.x, end, b, k.y, std.num.min(k.y + (end - k.x), b.len))
-                knots.push(k)
-                if k.shared.bytes < every / 2 { short += 1 }
-                i = std.num.max(i, (k.x + k.shared.bytes) / every)
+    let parts = (count + PLACES - 1) / PLACES
+    let knots: Vec<Vec<Knot>> = Vec.with_capacity(parts)
+    for _ in 0..parts { knots.push([]) }
+    // For each part how much further the new line of the nearest knot is than the old one.
+    let hints: Vec<i64> = Vec.filled(parts, 0)
+    let any = false
+    for sampled in [true, false] {
+        let wanted = [p for p in 0..parts if (p % SAMPLE == SAMPLE / 2 || parts < SAMPLE) == sampled]
+        let next = std.sync.Atomic.new(0u64)
+        let found = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), wanted.len()), { _ =>
+            let bench = Bench { files, a: std.bytes.Bytes.new(), b: std.bytes.Bytes.new() }
+            let mine: Vec<(u64, Vec<Knot>)> = []
+            loop {
+                let n = next.fetch_add(1, .Relaxed)
+                if n >= wanted.len() { break }
+                mine.push((wanted[n], bench.find_part(a, b, every, wanted[n] * PLACES, count, hints[wanted[n]])))
             }
-            mine.push((from / PLACES, move knots))
+            mine
+        })
+        for mine in found {
+            for (p, some) in mine {
+                any = any || some.len() > 0
+                knots[p] = some.clone()
+            }
         }
-        mine
-    })
-    let at: Vec<(u64, u64)> = Vec.filled(count / PLACES + 1, (std.u64.MAX, 0))
-    for w in 0..parts.len() { for n in 0..parts[w].len() { at[parts[w][n].0] = (w, n) } }
-    let found: Vec<Knot> = []
-    for (w, n) in at { if w != std.u64.MAX { found.append_copy(parts[w][n].1) } }
-    found
+        if !any { return [] }
+        if !sampled { break }
+        let hint: i64 = 0
+        for p in 0..parts {
+            // The next sample is nearer than the last from the middle on.
+            let near = p + SAMPLE / 2
+            if near < parts && knots[near].len() > 0 { hint = knots[near][0].y.to_i64() - knots[near][0].x.to_i64() }
+            hints[p] = hint
+        }
+    }
+    let all: Vec<Knot> = []
+    for some in knots { all.append_copy(some) }
+    all
+}
+
+/// The knots at the places from `from` on that one task looks at, of `count` in all. The new lines are likely
+/// to be `hint` bytes further than the old ones.
+priv fn Bench.find_part(mut r: Bench, a: [u8], b: [u8], every: u64, from: u64, count: u64, hint: i64) -> Vec<Knot> needs { std.os.Libc } {
+    let to = std.num.min(from + PLACES, count)
+    let end = if to == count { a.len } else { next_line(a, (to + 1) * every - 1, a.len) }
+    let knots: Vec<Knot> = []
+    let (ahead, missed, short): (i64, u64, u64) = (hint, 0, 0)
+    let i = from
+    // Where changes are that dense, more knots help nobody.
+    while i < to && short < 2 {
+        i += 1
+        let .Some(k) = find_knot(a, b, i * every, (i + 1) * every, ahead, missed == 0) else {
+            missed += 1
+            continue
+        }
+        missed = 0
+        ahead = k.y.to_i64() - k.x.to_i64()
+        k.shared = r.match_far(a, k.x, end, b, k.y, std.num.min(k.y + (end - k.x), b.len))
+        knots.push(k)
+        if k.shared.bytes < every / 2 { short += 1 }
+        i = std.num.max(i, (k.x + k.shared.bytes) / every)
+    }
+    knots
 }
 
 /// Finds knots with several tasks. Without enough of them it gives none, because then the files have

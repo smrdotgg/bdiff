@@ -111,3 +111,25 @@ test "sliding in blocks gives the same" (seed: u64) {
         assert done >= 20
     }
 }
+
+test "walks from the middle go on as one from the start" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
+        let r = std.rand.seeded(seed)
+        for round in 0..40u64 {
+            let a = random_text(mut r, r.below(600), [3u64, 50, 100000][round % 3])
+            let b = edit_text(mut r, a, 1 + r.below(20))
+            let s = compare(a, b, Search {})
+            let walks = s.walks(1 + r.below(20))
+            let at = Walk {}
+            let met: u64 = 1
+            loop {
+                if at.step(s) is .None { break }
+                if met < walks.len() && at.is_at(walks[met]) {
+                    assert at == walks[met]
+                    met += 1
+                }
+            }
+            assert met == walks.len()
+        }
+    }
+}

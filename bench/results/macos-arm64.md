@@ -9,39 +9,39 @@ Apple M1 (Virtual), Darwin arm64. Fastest of up to 15 runs.
 
 ## Time
 
-| | bdiff | GNU diff | git diff | Blood's bdiff |
-|:--|--:|--:|--:|--:|
-| 90 MB, equal | **9.7 ms** | 80.1 ms (8.3×) | 415 ms (42.9×) | 17.6 ms (1.8×) |
-| 90 MB, 10 lines changed | **11.8 ms** | 401 ms (33.9×) | 1.83 s (154.7×) | 29.9 ms (2.5×) |
-| 90 MB, 1% of lines changed | **21.9 ms** | 482 ms (22.0×) | 1.78 s (81.0×) | 45.0 ms (2.1×) |
-| 12 MB, every other line changed | **22.1 ms** | 114 ms (5.1×) | 358 ms (16.2×) | 38.7 ms (1.8×) |
-| 18 MB, nothing in common | **20.5 ms** | 158 ms (7.7×) | 482 ms (23.5×) | 30.2 ms (1.5×) |
-| 12 MB, blocks in a new order | **15.9 ms** | 1.65 s (103.7×) | 686 ms (43.2×) | 1.48 s (93.2×) |
-| 60,000 lines, 40 different ones | **26.0 ms** | 1.01 s (38.9×) | 191 ms (7.4×) | 875 ms (33.7×) |
+| | bdiff | bdiff on one core | GNU diff | git diff | Blood's bdiff |
+|:--|--:|--:|--:|--:|--:|
+| 90 MB, equal | **8.9 ms** | 10.2 ms (1.1×) | 89.0 ms (10.0×) | 18.5 ms (2.1×) | 16.4 ms (1.8×) |
+| 90 MB, 10 lines changed | 10.3 ms | **9.9 ms** (1.0×) | 344 ms (33.4×) | 842 ms (81.7×) | 25.5 ms (2.5×) |
+| 90 MB, 1% of lines changed | **16.2 ms** | 19.3 ms (1.2×) | 412 ms (25.4×) | 821 ms (50.6×) | 39.8 ms (2.5×) |
+| 12 MB, every other line changed | **15.3 ms** | 18.4 ms (1.2×) | 81.4 ms (5.3×) | 177 ms (11.5×) | 30.3 ms (2.0×) |
+| 18 MB, nothing in common | **17.9 ms** | **18.3 ms** (1.0×) | 130 ms (7.3×) | 306 ms (17.0×) | 27.0 ms (1.5×) |
+| 12 MB, blocks in a new order | **14.2 ms** | 16.2 ms (1.1×) | 1.50 s (105.5×) | 528 ms (37.1×) | 1.29 s (90.7×) |
+| 60,000 lines, 40 different ones | **16.5 ms** | **16.8 ms** (1.0×) | 912 ms (55.3×) | 179 ms (10.9×) | 844 ms (51.2×) |
 
 ## Memory
 
-| | bdiff | GNU diff | git diff | Blood's bdiff |
-|:--|--:|--:|--:|--:|
-| 90 MB, equal | 3.3 MB | 171.8 MB | 1.9 MB | 1.2 MB |
-| 90 MB, 10 lines changed | 4.0 MB | 271.2 MB | 218.0 MB | 21.0 MB |
-| 90 MB, 1% of lines changed | 9.3 MB | 291.9 MB | 224.0 MB | 28.0 MB |
-| 12 MB, every other line changed | 21.2 MB | 41.2 MB | 36.0 MB | 16.9 MB |
-| 18 MB, nothing in common | 22.0 MB | 66.7 MB | 61.8 MB | 16.8 MB |
-| 12 MB, blocks in a new order | 28.2 MB | 40.0 MB | 31.3 MB | 23.2 MB |
-| 60,000 lines, 40 different ones | 18.9 MB | 6.7 MB | 6.7 MB | 4.6 MB |
+| | bdiff | bdiff on one core | GNU diff | git diff | Blood's bdiff |
+|:--|--:|--:|--:|--:|--:|
+| 90 MB, equal | 2.8 MB | 1.3 MB | 171.9 MB | 1.8 MB | 1.3 MB |
+| 90 MB, 10 lines changed | 4.0 MB | 1.6 MB | 271.2 MB | 217.8 MB | 21.0 MB |
+| 90 MB, 1% of lines changed | 10.6 MB | 3.0 MB | 291.9 MB | 223.4 MB | 27.8 MB |
+| 12 MB, every other line changed | 21.0 MB | 11.3 MB | 41.3 MB | 36.0 MB | 17.4 MB |
+| 18 MB, nothing in common | 22.2 MB | 12.9 MB | 66.7 MB | 61.7 MB | 16.9 MB |
+| 12 MB, blocks in a new order | 28.0 MB | 13.3 MB | 40.0 MB | 31.3 MB | 23.2 MB |
+| 60,000 lines, 40 different ones | 18.8 MB | 17.6 MB | 8.4 MB | 7.7 MB | 5.1 MB |
 
 ## Changed lines
 
-| | bdiff | GNU diff | git diff | Blood's bdiff |
-|:--|--:|--:|--:|--:|
-| 90 MB, equal | 0 | 0 | 0 | 0 |
-| 90 MB, 10 lines changed | 20 | 20 | 20 | 20 |
-| 90 MB, 1% of lines changed | 20,200 | 20,200 | 20,200 | 20,200 |
-| 12 MB, every other line changed | 200,338 | 200,338 | 200,338 | 200,338 |
-| 18 MB, nothing in common | 600,000 | 600,000 | 600,000 | 600,000 |
-| 12 MB, blocks in a new order | 378,400 | 395,792 | 398,672 | 384,800 |
-| 60,000 lines, 40 different ones | 87,504 | 87,614 | 88,582 | 87,614 |
+| | bdiff | bdiff on one core | GNU diff | git diff | Blood's bdiff |
+|:--|--:|--:|--:|--:|--:|
+| 90 MB, equal | 0 | 0 | 0 | 0 | 0 |
+| 90 MB, 10 lines changed | 20 | 20 | 20 | 20 | 20 |
+| 90 MB, 1% of lines changed | 20,200 | 20,200 | 20,200 | 20,200 | 20,200 |
+| 12 MB, every other line changed | 200,338 | 200,338 | 200,338 | 200,338 | 200,338 |
+| 18 MB, nothing in common | 600,000 | 600,000 | 600,000 | 600,000 | 600,000 |
+| 12 MB, blocks in a new order | 378,400 | 378,400 | 395,792 | 398,672 | 384,800 |
+| 60,000 lines, 40 different ones | 87,504 | 87,504 | 87,614 | 88,582 | 87,614 |
 
 Apple M1 (Virtual), Darwin arm64. Fastest of up to 15 runs.
 
@@ -52,18 +52,18 @@ Apple M1 (Virtual), Darwin arm64. Fastest of up to 15 runs.
 
 ## Time
 
-| | bdiff | GNU diff | git diff | Blood's bdiff |
-|:--|--:|--:|--:|--:|
-| SQLite 3.44 to 3.50, one 9 MB file | **12.0 ms** | 83.9 ms (7.0×) | 177 ms (14.7×) | 21.8 ms (1.8×) |
+| | bdiff | bdiff on one core | GNU diff | git diff | Blood's bdiff |
+|:--|--:|--:|--:|--:|--:|
+| SQLite 3.44 to 3.50, one 9 MB file | **14.3 ms** | 19.9 ms (1.4×) | 133 ms (9.3×) | 142 ms (9.9×) | 26.2 ms (1.8×) |
 
 ## Memory
 
-| | bdiff | GNU diff | git diff | Blood's bdiff |
-|:--|--:|--:|--:|--:|
-| SQLite 3.44 to 3.50, one 9 MB file | 7.4 MB | 37.5 MB | 28.4 MB | 21.8 MB |
+| | bdiff | bdiff on one core | GNU diff | git diff | Blood's bdiff |
+|:--|--:|--:|--:|--:|--:|
+| SQLite 3.44 to 3.50, one 9 MB file | 8.2 MB | 6.5 MB | 37.4 MB | 28.2 MB | 22.1 MB |
 
 ## Changed lines
 
-| | bdiff | GNU diff | git diff | Blood's bdiff |
-|:--|--:|--:|--:|--:|
-| SQLite 3.44 to 3.50, one 9 MB file | 30,482 | 30,574 | 30,544 | 30,636 |
+| | bdiff | bdiff on one core | GNU diff | git diff | Blood's bdiff |
+|:--|--:|--:|--:|--:|--:|
+| SQLite 3.44 to 3.50, one 9 MB file | 30,482 | 30,482 | 30,574 | 30,544 | 30,636 |

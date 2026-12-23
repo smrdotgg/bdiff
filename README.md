@@ -33,17 +33,17 @@ This adds a link `~/.local/bin/diff`, which works wherever that directory comes 
 ### MacBook Pro, M4 Pro
 
 <!-- table: macbook-m4-pro -->
-| | bdiff | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
-|:--|--:|--:|--:|--:|--:|--:|
-| 90 MB, equal | **3.8 ms** | 47.8 ms | 158 ms | 12.5 ms | 6.6 MB | 172.0 MB |
-| 90 MB, 10 lines changed | **5.6 ms** | 204 ms | 789 ms | 16.8 ms | 9.9 MB | 328.4 MB |
-| 90 MB, 1% of lines changed | **9.8 ms** | 260 ms | 829 ms | 24.6 ms | 19.2 MB | 355.2 MB |
-| 12 MB, every other line changed | **8.7 ms** | 52.1 ms | 152 ms | 19.9 ms | 40.1 MB | 51.7 MB |
-| 18 MB, nothing in common | **9.2 ms** | 78.5 ms | 237 ms | 16.0 ms | 40.1 MB | 77.5 MB |
-| 12 MB, blocks in a new order | **9.5 ms** | 857 ms | 405 ms | 733 ms | 40.7 MB | 49.7 MB |
-| 60,000 lines, 40 different ones | **14.1 ms** | 578 ms | 120 ms | 493 ms | 18.5 MB | 7.1 MB |
-| SQLite 3.44 to 3.50, one 9 MB file | **5.6 ms** | 52.0 ms | 93.2 ms | 14.6 ms | 18.9 MB | 44.3 MB |
-| Linux 6.6 to 6.7, whole tree | **1.38 s** | 4.31 s | 13.15 s | 3.48 s | 53.8 MB | 172.4 MB |
+| | bdiff | bdiff on one core | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| 90 MB, equal | **3.7 ms** | 5.9 ms | 45.4 ms | 14.7 ms | 11.5 ms | 7.8 MB | 172.0 MB |
+| 90 MB, 10 lines changed | **4.9 ms** | 6.4 ms | 190 ms | 465 ms | 15.7 ms | 8.5 MB | 328.4 MB |
+| 90 MB, 1% of lines changed | **8.9 ms** | 12.4 ms | 246 ms | 497 ms | 23.5 ms | 24.2 MB | 355.2 MB |
+| 12 MB, every other line changed | **8.0 ms** | 11.2 ms | 51.4 ms | 109 ms | 19.3 ms | 36.1 MB | 51.7 MB |
+| 18 MB, nothing in common | **8.9 ms** | 11.4 ms | 76.5 ms | 178 ms | 15.6 ms | 34.8 MB | 77.5 MB |
+| 12 MB, blocks in a new order | **8.6 ms** | 10.1 ms | 850 ms | 364 ms | 731 ms | 38.5 MB | 49.7 MB |
+| 60,000 lines, 40 different ones | **10.9 ms** | **10.9 ms** | 574 ms | 119 ms | 485 ms | 19.9 MB | 7.1 MB |
+| SQLite 3.44 to 3.50, one 9 MB file | **4.8 ms** | 10.3 ms | 51.0 ms | 61.9 ms | 14.3 ms | 15.8 MB | 44.3 MB |
+| Linux 6.6 to 6.7, whole tree | **1.33 s** | 3.18 s | 4.20 s | 5.88 s | 3.35 s | 47.7 MB | 168.8 MB |
 
 Measured on Apple M4 Pro.
 <!-- end of table -->
@@ -51,19 +51,19 @@ Measured on Apple M4 Pro.
 ### Linux, GitHub runner
 
 <!-- table: linux-x86_64 -->
-| | bdiff | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
-|:--|--:|--:|--:|--:|--:|--:|
-| 90 MB, equal | **9.5 ms** | 140 ms | 163 ms | 19.1 ms | 2.7 MB | 170.8 MB |
-| 90 MB, 10 lines changed | **12.0 ms** | 749 ms | 1.44 s | 41.2 ms | 2.9 MB | 267.7 MB |
-| 90 MB, 1% of lines changed | **26.6 ms** | 914 ms | 1.48 s | 65.6 ms | 7.6 MB | 290.6 MB |
-| 12 MB, every other line changed | **26.2 ms** | 112 ms | 221 ms | 44.7 ms | 23.9 MB | 40.2 MB |
-| 18 MB, nothing in common | **29.9 ms** | 152 ms | 346 ms | 46.2 ms | 34.7 MB | 65.7 MB |
-| 12 MB, blocks in a new order | **27.5 ms** | 1.81 s | 703 ms | 1.29 s | 30.4 MB | 40.1 MB |
-| 60,000 lines, 40 different ones | **30.4 ms** | 1.07 s | 219 ms | 802 ms | 16.2 MB | 5.1 MB |
-| SQLite 3.44 to 3.50, one 9 MB file | **15.2 ms** | 115 ms | 153 ms | 33.0 ms | 9.5 MB | 36.3 MB |
-| Linux 6.6 to 6.7, whole tree | **688 ms** | 3.20 s | 14.09 s | 2.03 s | 48.6 MB | 58.8 MB |
+| | bdiff | bdiff on one core | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| 90 MB, equal | **7.7 ms** | 17.6 ms | 135 ms | 17.3 ms | 17.4 ms | 2.1 MB | 170.8 MB |
+| 90 MB, 10 lines changed | **10.1 ms** | 22.1 ms | 610 ms | 1.07 s | 39.5 ms | 2.9 MB | 267.7 MB |
+| 90 MB, 1% of lines changed | **24.9 ms** | 41.8 ms | 759 ms | 1.12 s | 61.8 ms | 10.4 MB | 290.6 MB |
+| 12 MB, every other line changed | **23.7 ms** | 31.6 ms | 81.8 ms | 150 ms | 42.5 ms | 26.3 MB | 40.2 MB |
+| 18 MB, nothing in common | **25.7 ms** | 32.0 ms | 121 ms | 240 ms | 41.0 ms | 31.5 MB | 65.7 MB |
+| 12 MB, blocks in a new order | **23.4 ms** | 28.9 ms | 1.79 s | 653 ms | 1.28 s | 27.0 MB | 40.1 MB |
+| 60,000 lines, 40 different ones | **23.7 ms** | **23.7 ms** | 1.07 s | 217 ms | 802 ms | 16.4 MB | 5.1 MB |
+| SQLite 3.44 to 3.50, one 9 MB file | **9.2 ms** | 16.2 ms | 86.1 ms | 90.5 ms | 24.7 ms | 9.2 MB | 36.3 MB |
+| Linux 6.6 to 6.7, whole tree | **505 ms** | 1.14 s | 2.17 s | 4.22 s | 1.19 s | 32.7 MB | 58.8 MB |
 
-Measured on AMD EPYC 9V74 80-Core Processor.
+Measured on AMD EPYC 9V74 80-Core Processor and Intel(R) Xeon(R) 6975P-C.
 <!-- end of table -->
 
 ### Notes
@@ -73,9 +73,12 @@ numbers are the fastest of 20 runs on the Mac, 10 for SQLite and Linux, and 15 o
 which are shared machines. Programs that need long for a case get fewer runs. The best time and any
 within 3% of it are bold.
 
-bdiff uses all cores for large files and trees, 12 on the Mac and 4 on the runner. "Memory" is what a
-program allocates. bdiff maps large files instead of copying them. The Mac's disk ignores case in file
-names, so its Linux trees lack the few files whose names differ only in case.
+bdiff uses all cores for large files and trees, 12 on the Mac and 4 on the runner. The other programs use
+one, so bdiff was also timed on one core, with `BLOOD_THREADS=1`. `git diff --no-index` ran outside of any
+repository, where it does less work. Earlier versions of this page had slower times for it, from inside one.
+
+"Memory" is what a program allocates. bdiff maps large files instead of copying them. The Mac's disk
+ignores case in file names, so its Linux trees lack the few files whose names differ only in case.
 
 [Blood's own bdiff](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bdiff) is a separate
 program from the Blood repository.
@@ -111,6 +114,7 @@ two are bdiff's own. The exit status is 0 for no differences, 1 for some and 2 f
 ## How it works
 
 1. Two files of the same size, 1 MB or more, are first read on several cores to see if they are equal.
+   On one core, bdiff times a few ways to read them on the first bytes and goes on with the fastest.
    Files of 256 KB and more are then mapped. SIMD comparison skips what the two have in common at the
    start and the end.
 2. In large files, bdiff takes lines at regular distances in the old one and looks for them in the new

@@ -50,21 +50,28 @@ def check(bdiff, seed, tmp):
     r = random.Random(seed)
     old, new, patched = (tmp / f"{seed}.{n}" for n in ("old", "new", "patched"))
     lines = make_lines(r, r.randrange(1_000_000, 9_000_000))
-    new.write_bytes(b"".join(edit(r, lines)))
+    changed = edit(r, lines)
+    loose = r.randrange(4) == 0
+    if loose: changed = [line.replace(b" ", b"   ") for line in changed]
+    new.write_bytes(b"".join(changed))
     if r.randrange(4) == 0: lines[-1] = lines[-1].rstrip(b"\n") or b"end"
     old.write_bytes(b"".join(lines))
     options = ["-a", "--label=x", "--label=y", *r.choice([["-u"], ["-u"], ["-U0"], ["-u", "--patience"], ["-u", "--histogram"], []])]
+    if loose: options.append("-w")
     try:
         outputs = []
         for tasks in 1, 3, 8:
             env = {**os.environ, "BLOOD_THREADS": str(tasks)}
             done = subprocess.run([bdiff, *options, old, new], capture_output=True, env=env)
-            if done.stderr or done.returncode != (old.read_bytes() != new.read_bytes()): return f"{seed} {options}: status {done.returncode} {done.stderr[:200]}"
+            differ = bool(done.stdout) if loose else old.read_bytes() != new.read_bytes()
+            if done.stderr or done.returncode != differ: return f"{seed} {options}: status {done.returncode} {done.stderr[:200]}"
             outputs.append(done.stdout)
         if outputs[0] != outputs[1] or outputs[0] != outputs[2]: return f"{seed} {options}: the output depends on the number of tasks"
         # GNU patch cannot apply every diff without context lines that repeats much.
         subprocess.run(["patch", "-s", "--binary", "-o", patched, old], input=outputs[0], capture_output=True)
-        if outputs[0] and patched.read_bytes() != new.read_bytes(): return f"{seed} {options}: the patch does not rebuild the new file"
+        # Without white space, lines that are equal keep that of the old file, and so may the end of the last one.
+        plain = lambda f: f.read_bytes().replace(b" ", b"").removesuffix(b"\n") if loose else f.read_bytes()
+        if outputs[0] and plain(patched) != plain(new): return f"{seed} {options}: the patch does not rebuild the new file"
         return None
     finally:
         for f in old, new, patched: f.unlink(missing_ok=True)

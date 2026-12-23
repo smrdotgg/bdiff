@@ -29,8 +29,15 @@ def call(program, args, cwd, stdin=b"", env=ENV):
     return p.returncode, p.stdout, p.stderr
 
 
-def make_files(r):
+# Options that ignore a difference, and what makes that difference in a line.
+LOOSE = {"-w": lambda x: x.replace(b" ", b"").replace(b"\t", b""), "-b": lambda x: x.replace(b" ", b"    "), "-Z": lambda x: x + b" \t   ",
+         "-E": lambda x: x.expandtabs(8), "-i": bytes.swapcase}
+
+
+def make_files(r, loosen=lambda x: x):
+    """Two files. In one of them `loosen` changes the lines that are equal otherwise."""
     n = r.choice([0, 1, 3, 8, 20, 60])
+    loose_old = r.random() < 0.5
     serial = iter(range(10 ** 6))
     fresh = lambda: (r.choice(LINES) % next(serial)).encode()
     old, new = [], []
@@ -47,7 +54,7 @@ def make_files(r):
             r.choice([old, new]).append(r.choice([b"", b"", b"  ", b"\t", b"\r"]))
             for _ in range(3): line = fresh(); old.append(line); new.append(line)
         elif kind == 5: old += [fresh() for _ in range(r.randint(1, 4))]; new += [fresh() for _ in range(r.randint(1, 4))]
-        else: old.append(line); new.append(line)
+        else: old.append(loosen(line) if loose_old else line); new.append(line if loose_old else loosen(line))
     ends = [b"" if r.random() < 0.15 else b"\n" for _ in range(2)]
     return tuple(b"\n".join(x) + end if x else b"" for x, end in zip((old, new), ends))
 
@@ -125,10 +132,11 @@ def random_case(r, root):
     if r.random() < REGEX_SHARE:
         (root / "a").write_text("".join(r.choice(["a", "b", "a", "b", "1", "_", " ", ".", "*", "\u00e9"]) for _ in range(r.randint(0, 7))) + "\n"); (root / "b").write_bytes(b"")
         return ["-I", random_regex(r), "a", "b"], b"", {**ENV, "LC_ALL": r.choice(["C", UTF8])}
-    a, b = make_files(r)
+    loose = r.choice(list(LOOSE)) if r.random() < 0.25 else None
+    a, b = make_files(r, LOOSE[loose]) if loose else make_files(r)
     (root / "a").write_bytes(a); (root / "b").write_bytes(b)
     env = ENV if r.random() < 0.7 else {**ENV, "LC_ALL": UTF8}
-    return random_options(r) + ["a", "b"], b"", env
+    return ([loose] if loose else []) + random_options(r) + ["a", "b"], b"", env
 
 
 def fixed_cases(root):
@@ -146,6 +154,8 @@ def fixed_cases(root):
     put("fold1", "\u00e9A\nSTRA\u00dfE\nq\n"); put("fold2", "\u00c9a\nstra\u00dfe\nq\n")
     moves = [pre + "%s" + end for pre in ("\b", "a\b", "ab\b\b\b", "a\r", "a\rbc", "a\t\b", "abc", "\u00e9") for end in ("x", "\bx", "\r\ty")]
     put("moves1", "".join(m % "\t" + "%d\n" % n for m in moves for n in range(1, 9))); put("moves2", "".join(m % (" " * n) + "%d\n" % n for m in moves for n in range(1, 9)))
+    put("tight", "".join("x%dy\n" % n for n in range(40)) + "old\nend1\nend2\nend3\n"); put("loose", "".join("x   %d   y   \n" % n for n in range(40)) + "new\nend 1\nend 2\nend 3\n")
+    for name in "old", "new": put("spike-" + name, name + "\n" + "x\n" * 64 + "y" * 1000 + "\nx\n" + name + "\nend\n")
     put("patterns", "*.o  \n\n  only\nA\n")
     for name, text in {"x/A": "1", "y/a": "2", "x/b": "1", "y/b": "2", "x/c.o": "q", "x/s/b.o": "1", "y/s/b.o": "2", "x/s/Z": "3", "x/only": "k", "y/yonly": "k",
                        "x/same": "s", "y/same": "s", "y/n": "t", "x/.hid": "1", "y/.hid": "2", "x/kind/f": "1", "y/kind": "f",
@@ -177,9 +187,11 @@ def fixed_cases(root):
         yield ["-u", "-F", r, "star", "c"], b"", ENV
     for r in ("^.\\{8\\}w", "\u00e9", "[[:alpha:]]\\{5\\} w", "^h\\w", "\u3042.", "\u3042$", "[^\u3042]$", "\\bw"):
         for env in (ENV, {**ENV, "LC_ALL": UTF8}): yield ["-I", r, "wide1", "none"], b"", env
+    for o in ("-u", "-U0", "-U1", "-U2", "-U9", "-c", "-C2", "-y", "", "-e", "-n", "-D X"):
+        for names in (["tight", "loose"], ["loose", "tight"]): yield ["-w", *o.split(), *names], b"", ENV
     for o in ("-E", "-E --tabsize=1", "-E --tabsize=2", "-E --tabsize=3 -Z", "-E --tabsize=4 -i", "-Eb"): yield o.split() + ["moves1", "moves2"], b"", ENV
     for pairs in (("noend1", "noend2"), ("noend2", "noend1"), ("noend1", "noend3"), ("noend1", "noend1"), ("noend3", "none"), ("none", "noend1"), ("dots1", "dots2"), ("code1", "code2"), ("a", "b"), ("a", "a"), ("c", "none"),
-                  ("none", "none"), ("wide1", "wide2"), ("raw", "wide1"), ("none", "nope"), ("l1", "l2"), ("dang", "a"), ("dang", "dang2"), ("fold1", "fold2")):
+                  ("none", "none"), ("wide1", "wide2"), ("raw", "wide1"), ("none", "nope"), ("l1", "l2"), ("dang", "a"), ("dang", "dang2"), ("fold1", "fold2"), ("spike-old", "spike-new")):
         for o in ("", "-u", "-c", "-e", "-f", "-n", "-y -W20", "-y -W37", "-yt -W30", "-y --left-column", "-y --suppress-common-lines -W20", "-D X", "-b", "-Z -y -W20", "-E", "-B", "-i", "--strip-trailing-cr", "-q", "-qs", "-s", "-ys -W20",
                   "-Ds X", "-p", "-pU1", "-F sub -U1", "-F sub -F main -c1", "-F X -U0", "-t", "-T", "-N", "-P", "--no-dereference", "--no-dereference -s", "--no-dereference -N", "--line-format=%L", "--unchanged-line-format=", "-be", "-bn", "-w", "-ew", "-l"):
             for env in ((ENV, {**ENV, "LC_ALL": UTF8}) if pairs[0] in ("wide1", "raw", "a", "fold1") else (ENV,)): yield o.split() + list(pairs), b"", env

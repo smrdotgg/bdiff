@@ -100,6 +100,14 @@ pub fn Walk.skip_near(mut at: Walk, script: Script, most: u64) {
 @inline
 pub fn Walk.is_last(at: Walk, script: Script) -> bool { at.i == script.old.len() && at.j == script.new.len() }
 
+/// Where the last change ended in the new file.
+priv fn Walk.new_end(at: Walk, script: Script) -> u64 {
+    // Lines that are equal under looser rules may have other lengths in the new file, but then every change
+    // names its place in both.
+    if at.j > 0 && script.new[at.j - 1].unchanged == at.unchanged { return script.new[at.j - 1].at + script.new[at.j - 1].bytes }
+    at.end - at.old_bytes + at.new_bytes
+}
+
 pub fn Walk.is_at(at: Walk, other: Walk) -> bool { at.i == other.i && at.j == other.j }
 
 /// Where a walk stands at the start, before every `every` runs of the old file, and at the end.
@@ -371,7 +379,7 @@ pub fn Options.hunk_gap(o: Options) -> u64 { std.num.min(o.context, std.u64.MAX 
 /// The number of context lines after the last change of a hunk, which `at` is behind, and their end in the old
 /// file.
 pub fn lines_after(j: Job, at: Walk) -> (u64, u64) {
-    let (to, new_to) = (at.end, at.end - at.old_bytes + at.new_bytes)
+    let (to, new_to) = (at.end, at.new_end(j.script))
     let after: u64 = 0
     while after < j.o.context && to < j.a.len && new_to < j.b.len {
         to = next_line(j.a, to, j.a.len)

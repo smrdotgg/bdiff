@@ -12,21 +12,24 @@ pub struct Search {
     pub horizon: u64 = 3
     /// Bytes of each file in the first window of hashed lines. Its table fits in the L2 cache.
     pub window: u64 = 1_048_576
+    /// Bytes of the old file for each place where several tasks look for what both share. Files with less
+    /// than four such places are compared by one.
+    pub every: u64 = 262_144
+    /// The files that hold the two texts.
+    pub files: Option<Files> = .None
 }
 
 /// Finds the lines to delete from `a` and add from `b` to turn one into the other.
-pub fn compare(a: [u8], b: [u8], how: Search) -> Script needs { std.tasks.Tasks } {
-    let script = Script.new()
-    let head = match_lines(a, 0, a.len, b, 0, b.len)
-    if head.bytes == a.len && head.bytes == b.len { return script }
-    let tail = match_tail(a, head.bytes, b, head.bytes)
-    let t = Texts { a, b, a_end: a.len - tail, b_end: b.len - tail }
+pub fn compare(a: [u8], b: [u8], how: Search) -> Script needs { std.tasks.Tasks, std.os.Libc } {
+    let knots = if std.num.min(a.len, b.len) / 4 >= how.every { find_knots(a, b, how.every, how.files) } else { Knots.none() }
+    let head = Texts { a, b, a_end: a.len, b_end: b.len, knots }.match_from(0, 0)
+    if head.bytes == a.len && head.bytes == b.len { return Script.new() }
+    let known = knots.tail(a.len, b.len, head.bytes)
+    let tail = known + match_tail(a[0..a.len - known], head.bytes, b[0..b.len - known], head.bytes)
+    let inner = knots.cut(a.len - tail, b.len - tail, head.bytes, how.window)
+    let t = Texts { a, b, a_end: a.len - tail, b_end: b.len - tail, knots: inner }
     let from = Place { x: head.bytes, y: head.bytes, unchanged: head.lines }
-    if how.method is .Myers {
-        search_nearby(t, how.method, how.window, mut script, mut from)
-    } else {
-        search_everything(t, how.method, mut script, mut from)
-    }
+    let script = if how.method is .Myers { search_nearby(t, how, from) } else { search_everything(t, how.method, from) }
     let lo = head.bytes
     let a_hi = t.a_end
     let b_hi = t.b_end
@@ -43,7 +46,7 @@ pub fn compare(a: [u8], b: [u8], how: Search) -> Script needs { std.tasks.Tasks 
 
 /// `compare` for lines that may differ within `rules` and still be equal. Every change then names its
 /// place in both files.
-pub fn compare_loosely(a: [u8], b: [u8], how: Search, rules: Rules) -> Script needs { std.tasks.Tasks } {
+pub fn compare_loosely(a: [u8], b: [u8], how: Search, rules: Rules) -> Script needs { std.tasks.Tasks, std.os.Libc } {
     let head = match_lines(a, 0, a.len, b, 0, b.len)
     if head.bytes == a.len && head.bytes == b.len { return Script.new() }
     let tail = match_tail(a, head.bytes, b, head.bytes)
@@ -63,7 +66,7 @@ pub fn compare_loosely(a: [u8], b: [u8], how: Search, rules: Rules) -> Script ne
     }
     let x = plain_form(a[from.x..a_end], rules)
     let y = plain_form(b[from.y..b_end], rules)
-    let found = compare(x.view_of(), y.view_of(), Search { horizon: std.u64.MAX, ..how })
+    let found = compare(x.view_of(), y.view_of(), Search { horizon: std.u64.MAX, files: .None, ..how })
     let script = Script.new()
     let (i, j): (u64, u64) = (0, 0)
     let done: u64 = 0
@@ -92,34 +95,87 @@ pub fn compare_loosely(a: [u8], b: [u8], how: Search, rules: Rules) -> Script ne
     script
 }
 
+/// What a task found from one place on: the changes as far as `end`, where the files differ again.
+priv struct Leg { script: Script, end: Place }
+
 /// Settles the files piece by piece: straight over the bytes while they stay close, and through a
 /// window of hashed lines where they do not. Memory follows the size of the largest rewrite
 /// rather than the size of the files.
-priv fn search_nearby(t: Texts, method: Method, first_window: u64, mut script: Script, mut from: Place) needs { std.tasks.Tasks } {
-    let trail = Trail.new()
-    let window = Window.new()
+///
+/// What follows a place depends on nothing before it. So several tasks start from the goals, and a
+/// part that a task did counts once the search comes to the place where that task started.
+priv fn search_nearby(t: Texts, how: Search, start: Place) -> Script needs { std.tasks.Tasks } {
+    let goals = t.knots.goals.view_of()
+    let hand = Hand.new()
+    let leg = Leg { script: Script.new(), end: start }
+    if goals.len == 0 {
+        hand.search_to(t, how, mut leg, std.u64.MAX)
+        return leg.script
+    }
+    let order = [i for i in 0..goals.len + 1]
+    let legs = std.tasks.par_map_dynamic(order, 1, { i =>
+        let one = Leg { script: Script.new(), end: if i == 0 { Place { x: start.x, y: start.y, unchanged: 0 } } else { goals[i - 1] } }
+        let own = Hand.new()
+        own.search_to(t, how, mut one, if i < goals.len { goals[i].x } else { std.u64.MAX })
+        one
+    })
+    let all = Script.new()
+    let at = start
+    let n: u64 = 0
     loop {
+        all.append(legs[n].script, at.unchanged)
+        at = Place { unchanged: at.unchanged + legs[n].end.unchanged, ..legs[n].end }
+        // Goes on alone as long as no task started here.
+        loop {
+            if at.x == t.a_end && at.y == t.b_end { return all }
+            while n < goals.len && goals[n].x < at.x { n += 1 }
+            if n < goals.len && goals[n].x == at.x && goals[n].y == at.y { break }
+            let one = Leg { script: Script.new(), end: at }
+            hand.search_to(t, how, mut one, at.x + 1)
+            all.append(one.script, 0)
+            at = one.end
+        }
+        n += 1
+    }
+}
+
+/// Room for a search, used again and again.
+priv struct Hand { trail: Trail, window: Window }
+
+priv fn Hand.new() -> Hand { Hand { trail: Trail.new(), window: Window.new() } }
+
+/// Goes on until the old file is settled as far as `stop`, or to the end.
+priv fn Hand.search_to(mut h: Hand, t: Texts, how: Search, mut leg: Leg, stop: u64) needs { std.tasks.Tasks } {
+    while leg.end.x < stop && (leg.end.x < t.a_end || leg.end.y < t.b_end) {
+        let from = leg.end
         let left = t.a_end - from.x + t.b_end - from.y
         let budget = std.num.min(8192, 64 + left / 32)
-        match search_direct(t, mut trail, mut script, mut from, budget, true) {
-            .End => return,
-            .Anchor => continue,
-            .TooFar => {},
+        let found = search_direct(t, mut h.trail, mut leg.script, mut leg.end, budget, true)
+        if found is .End { return }
+        if found is .Anchor { continue }
+        let goal = t.knots.goal_after(from.x + how.window / 4, from.y)
+        if !(goal is .Some(g) && search_window(t, mut h.window, mut leg.script, mut leg.end, g.x, g.y, false, how.method, false)) {
+            let size = how.window
+            let more = false
+            while !search_window(t, mut h.window, mut leg.script, mut leg.end, window_end(t.a, from.x, t.a_end, size), window_end(t.b, from.y, t.b_end, size), more, how.method, size == WINDOW_LIMIT) {
+                size = std.num.min(size * GROWTH, WINDOW_LIMIT)
+                more = true
+            }
         }
-        let size = first_window
-        let more = false
-        while !search_window(t, mut window, mut script, mut from, size, more, method, size == WINDOW_LIMIT) {
-            size = std.num.min(size * GROWTH, WINDOW_LIMIT)
-            more = true
-        }
-        if from.x == t.a_end && from.y == t.b_end { return }
+        let m = t.match_from(leg.end.x, leg.end.y)
+        leg.end.x += m.bytes
+        leg.end.y += m.bytes
+        leg.end.unchanged += m.lines
     }
 }
 
 /// Compares all lines at once, so that no choice depends on where a window ended.
-priv fn search_everything(t: Texts, method: Method, mut script: Script, mut from: Place) needs { std.tasks.Tasks } {
+priv fn search_everything(t: Texts, method: Method, start: Place) -> Script needs { std.tasks.Tasks } {
     let window = Window.new()
+    let script = Script.new()
+    let from = start
     while from.x < t.a_end || from.y < t.b_end {
-        let _ = search_window(t, mut window, mut script, mut from, WINDOW_LIMIT, false, method, true)
+        let _ = search_window(t, mut window, mut script, mut from, window_end(t.a, from.x, t.a_end, WINDOW_LIMIT), window_end(t.b, from.y, t.b_end, WINDOW_LIMIT), false, method, true)
     }
+    script
 }

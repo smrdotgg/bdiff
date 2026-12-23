@@ -1,0 +1,113 @@
+namespace bdiff
+
+priv fn slow_find(d: [u8], from: u64, to: u64, probe: [u8]) -> u64 {
+    for i in from..to {
+        if i + probe.len <= d.len && d[i..i + probe.len].eq(probe) { return i }
+    }
+    to
+}
+
+test "find_bytes agrees with the byte loop" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..400 {
+        let n = PROBE + r.below(400)
+        let kinds = 1 + r.below(3)
+        let d: Vec<u8> = []
+        for _ in 0..n { d.push(if r.below(20) < kinds { 'x' } else { 'a' }) }
+        let at = r.below(n - PROBE + 1)
+        let probe = d[at..at + PROBE]
+        let from = r.below(n)
+        let to = from + r.below(n - from + 1)
+        assert find_bytes(d, from, to, probe) == slow_find(d, from, to, probe)
+    }
+}
+
+/// `d` with a stretch of it moved, repeated or dropped, as large as an eighth of it.
+priv fn shuffle_text(mut r: std.rand.Rng, d: [u8]) -> Vec<u8> {
+    let from = next_line(d, r.below(d.len), d.len)
+    let to = next_line(d, std.num.min(from + r.below(d.len / 8), d.len), d.len)
+    let at = next_line(d, r.below(d.len), d.len)
+    let kind = r.below(3)
+    let out: Vec<u8> = []
+    for part in [(0u64, 0u64), (0, std.num.min(at, from)), (std.num.min(at, from), from), (to, d.len)] {
+        if kind < 2 && part.0 == std.num.min(at, from) && part.0 > 0 { out.append_copy(std.slice.to_vec(d[from..to])) }
+        out.append_copy(std.slice.to_vec(d[part.0..part.1]))
+    }
+    if kind == 1 { out.append_copy(std.slice.to_vec(d[from..to])) }
+    out
+}
+
+test "knots help to find a script that rebuilds the new file" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
+        let r = std.rand.seeded(seed)
+        let (tied, longer, whole): (u64, u64, u64) = (0, 0, 0)
+        for round in 0..48u64 {
+            let kinds = [40u64, 3000, 1000000][round % 3]
+            let a = random_text(mut r, 3000 + r.below(6000), kinds)
+            let every = [1000000u64, 2000, 300, 20][round % 4]
+            let b = edit_text(mut r, a, every)
+            for _ in 0..r.below(4) { b = shuffle_text(mut r, b) }
+            if round % 16 == 15 { b = a.clone() }
+            for window in [2000u64, 9000] {
+                let how = Search { window, every: 1500 }
+                let s = compare(a, b, how)
+                assert rebuild(a, b, s).view_of().eq(b)
+                assert s.is_empty() == a.eq(b)
+                longer += changed_lines(s.new)
+                whole += changed_lines(compare(a, b, Search { window, every: std.u64.MAX }).new)
+            }
+            if find_knots(a, b, 1500, .None).list.len() > 0 { tied += 1 }
+        }
+        assert tied >= 12
+        // Guided by knots, a script is hardly ever longer.
+        assert longer <= whole + whole / 20
+    }
+}
+
+test "what knots share is shared" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
+        let r = std.rand.seeded(seed)
+        for _ in 0..20 {
+            let a = random_text(mut r, 6000, 100000)
+            let b = edit_text(mut r, a, 100 + r.below(2000))
+            let knots = find_knots(a, b, 2000, .None)
+            let t = Texts { a: a.view_of(), b: b.view_of(), a_end: a.len(), b_end: b.len(), knots: knots }
+            for k in knots.list { assert k.shared == match_lines(a, k.x, a.len(), b, k.y, b.len()) }
+            // From any line, whether the other one belongs to it or not.
+            for _ in 0..200 {
+                let x = next_line(a, r.below(a.len()), a.len())
+                let k = if knots.list.len() > 0 { knots.list[r.below(knots.list.len())] } else { Knot { x: 0, y: 0, shared: Common { bytes: 0, lines: 0 } } }
+                let y = if x + k.y >= k.x && x + k.y - k.x <= b.len() { x + k.y - k.x } else { 0 }
+                if y > 0 && b[y - 1] != '\n' { y = 0 }
+                assert t.match_from(x, y) == match_lines(a, x, a.len(), b, y, b.len())
+            }
+        }
+    }
+}
+
+test "sliding in blocks gives the same" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
+        let r = std.rand.seeded(seed)
+        let done: u64 = 0
+        for round in 0..120u64 {
+            let a = random_text(mut r, 200 + r.below(2000), [3u64, 10, 100, 100000][round % 4])
+            let every = 2 + r.below(40)
+            let b = edit_text(mut r, a, every)
+            let s = compare(a, b, Search { horizon: 0 })
+            for (d, runs, other) in [(a.clone(), s.old.clone(), s.new.clone()), (b.clone(), s.new.clone(), s.old.clone())] {
+                if runs.len() < 16 { continue }
+                // Back up as far as they go, so that there is something to slide.
+                let count = 2 + r.below(runs.len() / 8 - 1)
+                let want = slide_block(d, runs, 0, runs.len(), other, 0, d.len()).runs
+                let got = runs.clone()
+                if slide_blocks(d, mut got, other, 0, d.len(), count) {
+                    assert got == want
+                    done += 1
+                } else {
+                    assert got == runs
+                }
+            }
+        }
+        assert done >= 20
+    }
+}

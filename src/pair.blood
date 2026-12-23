@@ -50,7 +50,7 @@ priv fn push_title(o: Options, s: Side, info: Option<std.sys.Stat>, index: u64, 
 /// Reads both sides, reporting each one that cannot be read. Of open-ended ones whose bytes alone
 /// count, this may keep only a part, and then `equal` says how they compare.
 priv fn read_pair(a: Side, b: Side, bytes_only: bool, text: bool, mut a_info: Option<std.sys.Stat>, mut b_info: Option<std.sys.Stat>, mut equal: Option<bool>, mut out: Out)
-    -> Option<(std.ReadMap, std.ReadMap)>
+    -> Option<(Content, Content)>
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
 {
     if a.path.is_dash() || b.path.is_dash() { out.stdin_spent = true }
@@ -65,14 +65,14 @@ priv fn read_pair(a: Side, b: Side, bytes_only: bool, text: bool, mut a_info: Op
                 return .None
             },
         }
-        return .Some((std.ReadMap.from_bytes(move x), std.ReadMap.from_bytes(move y)))
+        return .Some((Content.of(move x), Content.of(move y)))
     }
     let x = try read_side(a, mut a_info)
     if a.path.is_dash() && b.path.is_dash() {
         // Standard input can be read only once.
-        let copy = if x is .Ok(p) { bytes_of(p.view_of()) } else { std.bytes.Bytes.new() }
+        let copy = if x is .Ok(p) { bytes_of(p.map.view_of()) } else { std.bytes.Bytes.new() }
         return match move x {
-            .Ok(p) => .Some((move p, std.ReadMap.from_bytes(move copy))),
+            .Ok(p) => .Some((move p, Content.of(move copy))),
             .Err(e) => {
                 out.complain_io(e)
                 .None
@@ -86,12 +86,12 @@ priv fn read_pair(a: Side, b: Side, bytes_only: bool, text: bool, mut a_info: Op
         .Ok(p) => match move y {
             .Ok(q) => .Some((move p, move q)),
             .Err(_) => {
-                close_map(move p)
+                p.close()
                 .None
             },
         },
         .Err(_) => {
-            if move y is .Ok(q) { close_map(move q) }
+            if move y is .Ok(q) { q.close() }
             .None
         },
     }
@@ -180,6 +180,7 @@ priv struct Pair {
     a_info: Option<std.sys.Stat>
     b_info: Option<std.sys.Stat>
     nested: bool
+    files: Option<Files>
 }
 
 priv fn made_or(made: std.bytes.Bytes, raw: [u8]) -> [u8] { if made.len() > 0 { made.view_of() } else { raw } }
@@ -196,7 +197,7 @@ priv fn diff_texts(o: Options, p: Pair, x: [u8], y: [u8], mut out: Out) -> Optio
     let rules = o.rules
     rules.any_end = for_ed && (lacks_end(x) || lacks_end(y))
     let context = if o.format is .Unified || o.format is .Context { o.context } else { 0 }
-    let how = Search { method: o.method, horizon: std.num.max(o.horizon, context) }
+    let how = Search { method: o.method, horizon: std.num.max(o.horizon, context), files: p.files }
     let s = if rules.is_exact() { compare(x, y, how) } else { compare_loosely(x, y, how, rules) }
     if out.held && changed_bytes(s.old) + changed_bytes(s.new) > HOLD_LIMIT { return .None }
     let j = Job { o, a: x, b: y, script: s }
@@ -256,10 +257,10 @@ pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> O
         let equal: Option<bool> = .None
         let .Some(maps) = read_pair(a, b, bytes_only, o.text, mut a_info, mut b_info, mut equal, mut out) else { return .Some(TROUBLE) }
         let (old, new) = move maps
-        defer close_map(move old)
-        defer close_map(move new)
-        let x = old.view_of()
-        let y = new.view_of()
+        defer Content.close(move old)
+        defer Content.close(move new)
+        let x = old.map.view_of()
+        let y = new.map.view_of()
         if bytes_only || equal is .Some(_) || (!o.text && (is_binary(x) || is_binary(y))) {
             if !(equal ?? std.bytes.eq(x, y)) {
                 status = DIFFERENT
@@ -268,7 +269,7 @@ pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> O
         } else {
             let x_made = if o.strip_cr { without_cr(x) } else { std.bytes.Bytes.new() }
             let y_made = if o.strip_cr { without_cr(y) } else { std.bytes.Bytes.new() }
-            let pair = Pair { a, b, a_info, b_info, nested }
+            let pair = Pair { a, b, a_info, b_info, nested, files: if o.strip_cr { .None } else { files_behind(old, new) } }
             let .Some(found) = diff_texts(o, pair, made_or(x_made, x), made_or(y_made, y), mut out)? else { return .None }
             status = found
         }

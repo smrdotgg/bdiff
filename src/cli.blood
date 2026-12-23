@@ -410,8 +410,8 @@ priv fn read_excluded(mut o: Options, path: [u8]) needs { std.sys.Fs, std.sys.St
     let side = Side { path: std.path.OsPath.from_bytes(path) }
     let info: Option<std.sys.Stat> = .None
     let map = read_side(side, mut info) catch { e => fail Misuse { message: "${shown(path)}: ${e.kind.message()}", hint: false } }
-    defer close_map(move map)
-    let d = map.view_of()
+    defer Content.close(move map)
+    let d = map.map.view_of()
     let at: u64 = 0
     while at < d.len {
         let next = next_line(d, at, d.len)

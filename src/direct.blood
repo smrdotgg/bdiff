@@ -27,7 +27,7 @@ priv fn comes_from_delete(rows: [Reach], before: u64, row: u64, i: u64, a_end: u
 
 /// Whether the lines before `end` repeat with a short period. Such a match says little about
 /// where the files line up again.
-priv fn repeats(d: [u8], from: u64, end: u64) -> bool {
+pub fn repeats(d: [u8], from: u64, end: u64) -> bool {
     let starts: [u64; 25] = [0; 25]
     let at = end
     for i in 0..25u64 {
@@ -43,16 +43,11 @@ priv fn repeats(d: [u8], from: u64, end: u64) -> bool {
 }
 
 /// Greedy search straight over the bytes, one row per edit. It stores no per-line data, so files
-/// that differ in few places cost one pass. Records what it settles in `script` and moves `from`.
-/// Gives up after `budget` steps, leaving both untouched.
+/// that differ in few places cost one pass. The lines at `from` differ. Records what it settles in
+/// `script` and moves `from`. Gives up after `budget` steps, leaving both untouched.
 pub fn search_direct(t: Texts, mut trail: Trail, mut script: Script, mut from: Place, budget: u64, anchors: bool) -> Found {
     let a = t.a
     let b = t.b
-    let first = match_lines(a, from.x, t.a_end, b, from.y, t.b_end)
-    from.x += first.bytes
-    from.y += first.bytes
-    from.unchanged += first.lines
-    if from.x == t.a_end && from.y == t.b_end { return .End }
     trail.rows.clear()
     trail.rows.push(Reach { x: from.x, y: from.y, rank: 1 })
     let row: u64 = 0
@@ -77,7 +72,7 @@ pub fn search_direct(t: Texts, mut trail: Trail, mut script: Script, mut from: P
                 r = Reach { x: p.x, y: next_line(b, p.y, t.b_end), rank: p.rank }
             }
             if r.rank > 0 {
-                let m = match_lines(a, r.x, t.a_end, b, r.y, t.b_end)
+                let m = t.match_from(r.x, r.y)
                 r.x += m.bytes
                 r.y += m.bytes
                 r.rank += m.lines

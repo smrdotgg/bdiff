@@ -1,7 +1,7 @@
 namespace bdiff
 
 /// Lines in `runs`.
-priv fn changed_lines(runs: Vec<Run>) -> u64 {
+pub fn changed_lines(runs: Vec<Run>) -> u64 {
     let n: u64 = 0
     for r in runs { n += r.count }
     n
@@ -25,7 +25,7 @@ priv fn count_newlines(d: [u8], from: u64, to: u64) -> u64
 }
 
 /// Rebuilds the new file from the old one and `s`, checking each run's place on the way.
-priv fn rebuild(a: [u8], b: [u8], s: Script) -> Vec<u8> needs { std.test.Asserts } {
+pub fn rebuild(a: [u8], b: [u8], s: Script) -> Vec<u8> needs { std.test.Asserts } {
     let out: Vec<u8> = []
     let (at, unchanged): (u64, u64) = (0, 0)
     let (i, j): (u64, u64) = (0, 0)
@@ -60,7 +60,7 @@ priv fn rebuild(a: [u8], b: [u8], s: Script) -> Vec<u8> needs { std.test.Asserts
 }
 
 /// A text of `lines` lines drawn from `kinds` different ones, some ending without a newline.
-priv fn random_text(mut r: std.rand.Rng, lines: u64, kinds: u64) -> Vec<u8> {
+pub fn random_text(mut r: std.rand.Rng, lines: u64, kinds: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     for _ in 0..lines {
         let k = r.below(kinds)
@@ -72,7 +72,7 @@ priv fn random_text(mut r: std.rand.Rng, lines: u64, kinds: u64) -> Vec<u8> {
 }
 
 /// `d` with about one line in `every` dropped, replaced or repeated.
-priv fn edit_text(mut r: std.rand.Rng, d: [u8], every: u64) -> Vec<u8> {
+pub fn edit_text(mut r: std.rand.Rng, d: [u8], every: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < d.len {
@@ -91,7 +91,7 @@ priv fn edit_text(mut r: std.rand.Rng, d: [u8], every: u64) -> Vec<u8> {
     out.into_vec()
 }
 
-priv fn assert_rebuilds(a: [u8], b: [u8]) needs { std.test.Asserts, std.tasks.Tasks } {
+priv fn assert_rebuilds(a: [u8], b: [u8]) needs { std.test.Asserts, std.tasks.Tasks, std.os.Libc } {
     for method in [Method.Myers, Method.Minimal, Method.Patience, Method.Histogram] {
         let s = compare(a, b, Search { method })
         assert rebuild(a, b, s).view_of().eq(b)
@@ -104,7 +104,7 @@ priv fn assert_rebuilds(a: [u8], b: [u8]) needs { std.test.Asserts, std.tasks.Ta
 }
 
 test "every script rebuilds the new file" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
         let r = std.rand.seeded(seed)
         for round in 0..60u64 {
             let kinds = [2u64, 6, 50, 100000][round % 4]
@@ -118,14 +118,14 @@ test "every script rebuilds the new file" (seed: u64) {
 }
 
 test "empty files and missing newlines" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
         let texts: Vec<str> = ["", "a", "a\n", "a\n\n", "\n", "\n\n", "b\na", "b\na\n", "a\nb", "a\na\na\n", "\na", "a\n\nb\n"]
         for a in texts { for b in texts { assert_rebuilds(a, b) } }
     }
 }
 
 test "a change slides down to the end of its block" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
         let a = "one\n}\ntwo\n}\n"
         let b = "one\n}\nnew\n}\ntwo\n}\n"
         let s = compare(a, b, Search {})
@@ -135,7 +135,7 @@ test "a change slides down to the end of its block" {
 }
 
 test "Minimal is never longer than the others" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
         let r = std.rand.seeded(seed)
         for round in 0..20u64 {
             let a = random_text(mut r, 400, 3 + round * 5)
@@ -149,7 +149,7 @@ test "Minimal is never longer than the others" (seed: u64) {
 }
 
 test "a long insertion between repeated lines keeps the rest aligned" (seed: u64) {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
         let r = std.rand.seeded(seed)
         let kinds = 2 + r.below(60)
         let a = random_text(mut r, 14000, kinds)

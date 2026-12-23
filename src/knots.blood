@@ -1,0 +1,388 @@
+// Kernel: find_bytes looks for a short text 32 bytes at a time.
+// Reference: src/knots_tests.blood#slow_find
+// Test: src/knots_tests.blood#find_bytes agrees with the byte loop
+namespace bdiff
+
+/// Bytes of the text that `find_bytes` looks for.
+pub const PROBE: u64 = 32
+/// Bytes compared to see whether two places go together.
+priv const TRIAL: u64 = 12_288
+/// The same if the lines are too long for that.
+priv const LONG_TRIAL: u64 = 65_536
+/// How far from the place where the last line was found the search for a line goes first.
+priv const CLOSE: u64 = 8_192
+/// How far from the other places where a line is likely to be it goes after that.
+priv const NEAR: u64 = 65_536
+/// The widest range that is searched as a whole.
+priv const WHOLE_RANGE: u64 = 1_310_720
+/// Places in a row that one task tries, each with the help of the one before.
+priv const PLACES: u64 = 4
+/// Lines tried at each place, and matches of the probe looked at for each.
+priv const TRIES: u64 = 2
+priv const HITS: u64 = 16
+/// Bytes of a file that a task reads at a time.
+priv const READ_SIZE: u64 = 262_144
+
+/// Two line starts from which both files go on with the same lines for a while. `shared` is all that
+/// they share from there on.
+@derive(Copy)
+pub struct Knot {
+    pub x: u64
+    pub y: u64
+    pub shared: Common
+}
+
+/// Knots in the order of both files, about one for every `every` bytes of the old file. They are guesses that
+/// proved right, so they say nothing about where a good script lines the files up. They only save
+/// comparing the same bytes twice, and give several tasks places to start.
+pub struct Knots {
+    pub list: Vec<Knot>
+    priv every: u64
+    /// Entry `i` is the first knot at or after byte `i * every` of the old file.
+    priv first: Vec<u32>
+    /// Ends of what some of the knots share, where the files differ again. They are far enough apart for a
+    /// window of hashed lines between any two.
+    pub goals: Vec<Place>
+}
+
+pub fn Knots.none() -> Knots { Knots { list: [], every: 1, first: [], goals: [] } }
+
+/// The first place in `d[from..to]` where `probe`, which has `PROBE` bytes, starts, or `to`.
+pub fn find_bytes(d: [u8], from: u64, to: u64, probe: [u8]) -> u64
+    requires probe.len == PROBE && from <= to && to <= d.len
+{
+    let i = from
+    while i + 2 * PROBE <= d.len && i < to {
+        let hits = ((std.simd.u8x32.load(d, i) == probe[0]) & (std.simd.u8x32.load(d, i + PROBE - 1) == probe[PROBE - 1])).bitmask()
+        while hits != 0 {
+            let at = i + hits.trailing_zeros().to_u64()
+            if at >= to { return to }
+            if std.bytes.eq(d[at..at + PROBE], probe) { return at }
+            hits &= hits - 1
+        }
+        i += PROBE
+    }
+    while i < to && i + PROBE <= d.len {
+        if std.bytes.eq(d[i..i + PROBE], probe) { return i }
+        i += 1
+    }
+    to
+}
+
+/// Whether the line at `p[x]` and those after it are the same as from `q[y]` on, for long enough to say that
+/// they belong together. The parts start with the byte before.
+priv fn go_together(p: [u8], x: u64, q: [u8], y: u64) -> bool {
+    if y >= q.len || q[y - 1] != '\n' { return false }
+    let n = std.num.min(p.len - x, q.len - y)
+    // With one byte less on one side, a line that the part cuts off does not count.
+    let m = match_lines(p, x, x + n, q, y, y + n - 1)
+    m.lines >= ANCHOR_LINES && !repeats(p, x, x + m.bytes)
+}
+
+/// Looks for the line that `p` holds from its second byte on among the lines that start in `lo..hi`.
+priv fn find_line(b: [u8], p: [u8], lo: u64, hi: u64) -> Option<u64> {
+    let from = std.num.max(lo, 1) - 1
+    let to = std.num.min(hi, b.len)
+    if from + PROBE >= to || p.len < PROBE { return .None }
+    let q = b[from..std.num.min(to + p.len, b.len)]
+    let at: u64 = 0
+    for _ in 0..HITS {
+        // The newline before the line is part of the probe.
+        at = find_bytes(q, at, to - from, p[0..PROBE])
+        if at >= to - from { return .None }
+        if go_together(p, 1, q, at + 1) { return .Some(from + at + 1) }
+        at += 1
+    }
+    .None
+}
+
+/// Looks for a knot whose old line starts in `from..to`. `ahead` is how much further the new line of the last
+/// knot was than the old one.
+priv fn find_knot(a: [u8], b: [u8], from: u64, to: u64, ahead: i64, widely: bool) -> Option<Knot> {
+    let at = from
+    let ends = b.len.to_i64() - a.len.to_i64()
+    for _ in 0..TRIES {
+        let x = next_line(a, at - 1, a.len)
+        if x >= to || x + PROBE > a.len { return .None }
+        let p = a[x - 1..std.num.min(x + TRIAL, a.len)]
+        let found: Option<u64> = .None
+        // The same distance as before, and the same distance from the start and from the end.
+        for shift in [ahead, 0, ends] {
+            let y = (x.to_i64() + shift)
+            if found is .Some(_) || y < 1 || y.to_u64() >= b.len { continue }
+            if go_together(p, 1, b[y.to_u64() - 1..std.num.min(y.to_u64() - 1 + p.len, b.len)], 1) { found = .Some(y.to_u64()) }
+        }
+        if found is .None && ahead != 0 {
+            let y = std.num.max(x.to_i64() + ahead, 0).to_u64()
+            found = find_line(b, p, y.saturating_sub(CLOSE), y + CLOSE)
+        }
+        if found is .None && widely {
+            // Everything between the two, or else what is near to them.
+            let other = std.num.max(x.to_i64() + ends, 0).to_u64()
+            let (low, high) = (std.num.min(x, other), std.num.max(x, other))
+            if high - low <= WHOLE_RANGE {
+                found = find_line(b, p, low.saturating_sub(NEAR), high + NEAR)
+            } else {
+                found = find_line(b, p, low.saturating_sub(NEAR), low + NEAR)
+                if found is .None { found = find_line(b, p, high.saturating_sub(NEAR), high + NEAR) }
+            }
+        }
+        if found is .Some(y) { return .Some(Knot { x, y, shared: Common { bytes: 0, lines: 0 } }) }
+        at = x + (to - from) / 4
+        if at >= to { return .None }
+    }
+    .None
+}
+
+/// Room to read a piece of both files.
+priv struct Bench { files: Option<Files>, a: std.bytes.Bytes, b: std.bytes.Bytes }
+
+/// `match_lines` for long matches. It reads what is not near the start from the files, because the first look
+/// at a page of a mapped file takes longer than copying it, above all when several tasks do so.
+priv fn Bench.match_far(mut r: Bench, a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64) -> Common needs { std.os.Libc } {
+    let near = std.num.min(x + TRIAL, x_end)
+    let done = match_lines(a, x, near, b, y, std.num.min(y + TRIAL - 1, y_end))
+    if r.files is .Some(f) && done.bytes * 2 > TRIAL {
+        if r.a.len() == 0 {
+            r.a = std.bytes.Bytes.zeroed(READ_SIZE)
+            r.b = std.bytes.Bytes.zeroed(READ_SIZE)
+        }
+        loop {
+            let (i, j) = (x + done.bytes, y + done.bytes)
+            let i_len = std.num.min(READ_SIZE, x_end - i)
+            let j_len = std.num.min(READ_SIZE, y_end - j)
+            if !read_at(f.a, mut r.a.slice_mut(0, i_len), i) || !read_at(f.b, mut r.b.slice_mut(0, j_len), j) { break }
+            let last = i + i_len == x_end || j + j_len == y_end
+            // A line that only the size cuts off does not count, thanks to one byte less on one side.
+            if !last { j_len -= 1 }
+            let p = r.a.view_of()[0..i_len]
+            let q = r.b.view_of()[0..j_len]
+            let m = match_lines(p, 0, i_len, q, 0, j_len)
+            done = Common { bytes: done.bytes + m.bytes, lines: done.lines + m.lines }
+            if last || !std.bytes.eq(p[m.bytes..j_len], q[m.bytes..j_len]) { return done }
+            // The rest of a very long line.
+            if m.bytes == 0 { break }
+        }
+    }
+    let m = match_lines(a, x + done.bytes, x_end, b, y + done.bytes, y_end)
+    Common { bytes: done.bytes + m.bytes, lines: done.lines + m.lines }
+}
+
+/// Fills `buf` from byte `at` of a file, if it can.
+priv fn read_at(fd: i32, mut buf: [u8], at: u64) -> bool needs { std.os.Libc } {
+    let got = try std.os.Libc.pread(fd, mut buf, at.to_i64())
+    got is .Ok(n) && n == buf.len.to_i64()
+}
+
+/// The knots whose places grow in the new file too, chosen to share as many bytes as possible.
+priv fn in_order(found: Vec<Knot>) -> Vec<Knot> {
+    let n = found.len()
+    let by_place = [(found[i].y, i) for i in 0..n]
+    by_place.sort()
+    let rank: Vec<u64> = Vec.filled(n, 0)
+    for r in 0..n { rank[by_place[r].1] = r + 1 }
+    // Knot `i` ends a choice that shares `best[i]` bytes and goes on from `before[i]`. `tree` holds the knot
+    // with the most for ranges of ranks, as a Fenwick tree does.
+    let best: Vec<u64> = Vec.filled(n, 0)
+    let before: Vec<u64> = Vec.filled(n, NO_KNOT)
+    let tree: Vec<u64> = Vec.filled(n + 1, NO_KNOT)
+    let last = NO_KNOT
+    for i in 0..n {
+        let r = rank[i] - 1
+        while r > 0 {
+            if tree[r] != NO_KNOT && found[tree[r]].y < found[i].y && best[tree[r]] > best[i] {
+                best[i] = best[tree[r]]
+                before[i] = tree[r]
+            }
+            r &= r - 1
+        }
+        best[i] += found[i].shared.bytes
+        r = rank[i]
+        while r <= n {
+            if tree[r] == NO_KNOT || best[tree[r]] < best[i] { tree[r] = i }
+            r += r & (std.u64.MAX - r + 1)
+        }
+        if last == NO_KNOT || best[i] > best[last] { last = i }
+    }
+    let chosen: Vec<Knot> = []
+    while last != NO_KNOT {
+        chosen.push(found[last])
+        last = before[last]
+    }
+    chosen.reverse()
+    chosen
+}
+
+priv const NO_KNOT: u64 = std.u64.MAX
+
+/// Knots after each `every` bytes of the old file, as far as there are any and no other knot shares that part.
+/// Each holds what it shares before the part of the next task.
+priv fn find_all(a: [u8], b: [u8], every: u64, files: Option<Files>) -> Vec<Knot> needs { std.tasks.Tasks, std.os.Libc } {
+    let count = std.num.max(a.len / every, 1) - 1
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), count / PLACES + 1), { _ =>
+        let bench = Bench { files, a: std.bytes.Bytes.new(), b: std.bytes.Bytes.new() }
+        let mine: Vec<(u64, Vec<Knot>)> = []
+        loop {
+            let from = next.fetch_add(PLACES, .Relaxed)
+            if from >= count { break }
+            let to = std.num.min(from + PLACES, count)
+            let end = if to == count { a.len } else { next_line(a, (to + 1) * every - 1, a.len) }
+            let knots: Vec<Knot> = []
+            let (ahead, missed, short): (i64, u64, u64) = (0, 0, 0)
+            let i = from
+            // Where changes are that dense, more knots help nobody.
+            while i < to && short < 2 {
+                i += 1
+                let .Some(k) = find_knot(a, b, i * every, (i + 1) * every, ahead, missed == 0) else {
+                    missed += 1
+                    continue
+                }
+                missed = 0
+                ahead = k.y.to_i64() - k.x.to_i64()
+                k.shared = bench.match_far(a, k.x, end, b, k.y, std.num.min(k.y + (end - k.x), b.len))
+                knots.push(k)
+                if k.shared.bytes < every / 2 { short += 1 }
+                i = std.num.max(i, (k.x + k.shared.bytes) / every)
+            }
+            mine.push((from / PLACES, move knots))
+        }
+        mine
+    })
+    let at: Vec<(u64, u64)> = Vec.filled(count / PLACES + 1, (std.u64.MAX, 0))
+    for w in 0..parts.len() { for n in 0..parts[w].len() { at[parts[w][n].0] = (w, n) } }
+    let found: Vec<Knot> = []
+    for (w, n) in at { if w != std.u64.MAX { found.append_copy(parts[w][n].1) } }
+    found
+}
+
+/// Finds knots with several tasks. Without enough of them it gives none, because then the files have
+/// little in common or it moved. The result does not depend on the number of tasks.
+pub fn find_knots(a: [u8], b: [u8], every: u64, files: Option<Files>) -> Knots needs { std.tasks.Tasks, std.os.Libc } {
+    let knots = in_order(find_all(a, b, every, files))
+    if knots.len() * PLACES * 2 < a.len / every { return Knots.none() }
+    let good: Vec<Knot> = []
+    // Whether each good knot shares all lines up to the next, so that it shares what that one does.
+    let joined: Vec<bool> = []
+    let i: u64 = 0
+    while i < knots.len() {
+        let k = knots[i]
+        i += 1
+        let joins = false
+        // Past the end of its part, and past any wrong knot.
+        loop {
+            let (x, y) = (k.x + k.shared.bytes, k.y + k.shared.bytes)
+            while i < knots.len() && knots[i].x <= x && !joins {
+                joins = knots[i].x == x && knots[i].y == y
+                if !joins { i += 1 }
+            }
+            if joins { break }
+            let (x_end, y_end) = if i < knots.len() { (knots[i].x, std.num.min(y + (knots[i].x - x), b.len)) } else { (a.len, b.len) }
+            let more = match_lines(a, x, x_end, b, y, y_end)
+            k.shared = Common { bytes: k.shared.bytes + more.bytes, lines: k.shared.lines + more.lines }
+            if i == knots.len() || x + more.bytes < x_end { break }
+        }
+        good.push(k)
+        joined.push(joins)
+    }
+    let n = good.len()
+    while n > 1 {
+        n -= 1
+        if joined[n - 1] {
+            good[n - 1].shared = Common { bytes: good[n - 1].shared.bytes + good[n].shared.bytes, lines: good[n - 1].shared.lines + good[n].shared.lines }
+        }
+    }
+    index_knots(move good, every)
+}
+
+priv fn index_knots(move list: Vec<Knot>, every: u64) -> Knots {
+    let first: Vec<u32> = []
+    if list.len() > 0 {
+        let k: u64 = 0
+        for i in 0..list[list.len() - 1].x / every + 1 {
+            while list[k].x < i * every { k += 1 }
+            first.push(k.to_u32())
+        }
+    }
+    Knots { list: move list, every, first: move first, goals: [] }
+}
+
+/// Bytes at the end that the knots show to be the same in both files after byte `from` of each.
+pub fn Knots.tail(k: Knots, a_len: u64, b_len: u64, from: u64) -> u64 {
+    let n = k.list.len()
+    let tail: u64 = 0
+    while n > 0 {
+        n -= 1
+        let q = k.list[n]
+        if q.x < from || q.y < from || q.x + q.shared.bytes != a_len || q.y + q.shared.bytes != b_len { break }
+        tail = q.shared.bytes
+    }
+    tail
+}
+
+/// Drops the knots that share something behind `a_end` or `b_end`, and picks goals behind byte `from`
+/// that are at least `apart` bytes from each other.
+pub fn Knots.cut(move k: Knots, a_end: u64, b_end: u64, from: u64, apart: u64) -> Knots {
+    let every = k.every
+    let inner = index_knots([q for q in k.list if q.x + q.shared.bytes <= a_end && q.y + q.shared.bytes <= b_end], every)
+    let last = Place { x: from, y: from, unchanged: 0 }
+    for q in inner.list {
+        let g = Place { x: q.x + q.shared.bytes, y: q.y + q.shared.bytes, unchanged: 0 }
+        if g.x == a_end && g.y == b_end { break }
+        if g.x >= last.x + apart && g.y > last.y {
+            inner.goals.push(g)
+            last = g
+        }
+    }
+    inner
+}
+
+/// The first goal at or after byte `x` of the old file, if it is after byte `y` of the new one.
+pub fn Knots.goal_after(k: Knots, x: u64, y: u64) -> Option<Place> {
+    let (lo, hi): (u64, u64) = (0, k.goals.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if k.goals[mid].x < x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < k.goals.len() && k.goals[lo].y > y { .Some(k.goals[lo]) } else { .None }
+}
+
+/// The number of the first knot at or after byte `x` of the old file.
+@inline
+priv fn Knots.after(k: Knots, x: u64) -> u64 {
+    let i = x / k.every
+    if i >= k.first.len() { return k.list.len() }
+    let n = k.first[i].to_u64()
+    while n < k.list.len() && k.list[n].x < x { n += 1 }
+    n
+}
+
+/// The lines that both files share from `x` and `y` on, as `match_lines` finds them.
+@inline
+pub fn Texts.match_from(t: Texts, x: u64, y: u64) -> Common {
+    if t.knots.list.len() == 0 { return match_lines(t.a, x, t.a_end, t.b, y, t.b_end) }
+    t.match_over_knots(x, y)
+}
+
+priv fn Texts.match_over_knots(t: Texts, x: u64, y: u64) -> Common {
+    let n = t.knots.after(x)
+    let done = Common { bytes: 0, lines: 0 }
+    loop {
+        let (i, j) = (x + done.bytes, y + done.bytes)
+        let all = n == t.knots.list.len()
+        let (x_end, y_end) = (t.a_end, t.b_end)
+        if !all {
+            let q = t.knots.list[n]
+            if j + (q.x - i) > t.b_end { all = true } else {
+                x_end = q.x
+                y_end = j + (q.x - i)
+            }
+        }
+        let m = match_lines(t.a, i, x_end, t.b, j, y_end)
+        done = Common { bytes: done.bytes + m.bytes, lines: done.lines + m.lines }
+        if all || i + m.bytes < x_end { return done }
+        let q = t.knots.list[n]
+        if q.y == y_end { return Common { bytes: done.bytes + q.shared.bytes, lines: done.lines + q.shared.lines } }
+        n += 1
+    }
+}

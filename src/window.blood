@@ -1,7 +1,7 @@
 namespace bdiff
 
 /// The longest window, which keeps offsets inside 32 bits.
-priv const WINDOW_LIMIT: u64 = 4_026_531_840
+pub const WINDOW_LIMIT: u64 = 4_026_531_840
 
 /// `len` equal lines in a row, by line number within the window.
 @derive(Copy)
@@ -18,7 +18,7 @@ pub fn Window.new() -> Window { Window { table: Table.new(), graph: Graph.new(),
 
 /// The end of a window of about `size` bytes from `at`, on a line boundary. It takes the rest too if
 /// that is no longer than the window, which saves a round.
-priv fn window_end(d: [u8], at: u64, end: u64, size: u64) -> u64 {
+pub fn window_end(d: [u8], at: u64, end: u64, size: u64) -> u64 {
     if end - at <= std.num.min(size * 2, WINDOW_LIMIT) { end } else { next_line(d, at + size, end) }
 }
 
@@ -27,14 +27,12 @@ priv const BULK_FROM: u64 = 1_048_576
 /// Bytes that one of them reads at a time.
 priv const STRETCH: u64 = 262_144
 
-/// Compares the next `size` bytes of both files by hashed lines, records what that settles and
+/// Compares both files as far as `a_to` and `b_to` by hashed lines, records what that settles and
 /// moves `from`. With `more`, the window grows from the last call instead of starting over. A window
 /// that stops short of the ends counts only up to its last long run of equal lines, because what
 /// follows may line up differently once more text is seen. Without such a run it reports false and
 /// changes nothing, unless `force` is set.
-pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Place, size: u64, more: bool, method: Method, force: bool) -> bool needs { std.tasks.Tasks } {
-    let a_to = window_end(t.a, from.x, t.a_end, size)
-    let b_to = window_end(t.b, from.y, t.b_end, size)
+pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Place, a_to: u64, b_to: u64, more: bool, method: Method, force: bool) -> bool needs { std.tasks.Tasks } {
     let whole = a_to == t.a_end && b_to == t.b_end
     // Windows only grow, so one that the table keeps for more never follows a large one.
     if a_to - from.x + b_to - from.y >= BULK_FROM {

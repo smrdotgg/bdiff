@@ -34,6 +34,17 @@ priv fn add_run(mut runs: Vec<Run>, r: Run) {
     runs.push(r)
 }
 
+/// Adds the runs of `more`, which counted its unchanged lines from a place behind `unchanged` of them.
+pub fn Script.append(mut s: Script, more: Script, unchanged: u64) {
+    append_runs(mut s.old, more.old, unchanged)
+    append_runs(mut s.new, more.new, unchanged)
+}
+
+priv fn append_runs(mut runs: Vec<Run>, more: Vec<Run>, unchanged: u64) {
+    runs.reserve(more.len())
+    for r in more { add_run(mut runs, Run { unchanged: r.unchanged + unchanged, ..r }) }
+}
+
 /// Bytes in `runs`.
 pub fn changed_bytes(runs: Vec<Run>) -> u64 {
     let n: u64 = 0
@@ -55,4 +66,5 @@ pub struct Texts {
     pub b: view [u8]
     pub a_end: u64
     pub b_end: u64
+    pub knots: view Knots
 }

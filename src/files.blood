@@ -57,23 +57,54 @@ pub fn link_target(s: Side) -> Vec<u8> needs { std.os.Libc } fails { std.sys.IoE
     }
 }
 
-/// The whole content of one side. Sets `info` if the side was not looked up before. Give the map
-/// back with `close_map`.
-pub fn read_side(s: Side, mut info: Option<std.sys.Stat>) -> std.ReadMap needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
-    if s.missing { return std.ReadMap.empty() }
+/// Everything in one side, and the file it comes from if it can be read again.
+pub linear struct Content {
+    pub map: std.ReadMap
+    priv fd: Option<std.os.Fd>
+}
+
+pub fn Content.of(move data: std.bytes.Bytes) -> Content { Content { map: std.ReadMap.from_bytes(move data), fd: .None } }
+
+pub fn Content.close(move c: Content) needs { std.os.Libc } {
+    let Content { map, fd } = move c
+    let _ = try map.close()
+    if move fd is .Some(f) { std.os.close_quiet(move f) }
+}
+
+/// The open files behind two texts, for reading them by offset.
+@derive(Copy)
+pub struct Files { pub a: i32, pub b: i32 }
+
+pub fn files_behind(a: Content, b: Content) -> Option<Files> {
+    if a.fd is .Some(f) && b.fd is .Some(g) { .Some(Files { a: f.borrow().raw_fd(), b: g.borrow().raw_fd() }) } else { .None }
+}
+
+/// The whole content of one side. Sets `info` if the side was not looked up before.
+pub fn read_side(s: Side, mut info: Option<std.sys.Stat>) -> Content needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if s.missing { return Content.of(std.bytes.Bytes.new()) }
     if s.path.is_dash() {
         let data = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut data)? > 0 {}
-        return std.ReadMap.from_bytes(move data)
+        return Content.of(move data)
     }
     try { read_file(s.path.view_of(), mut info)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, s.path.display_safe()) }
 }
 
 /// `read_side` for a file. It uses the plain system calls: `std.sys.Fs` tells the thread pool about each
 /// of them, which takes longer than reading a small file.
-priv fn read_file(path: [u8], mut info: Option<std.sys.Stat>) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+priv fn read_file(path: [u8], mut info: Option<std.sys.Stat>) -> Content needs { std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.open_bytes(path, std.os.O_RDONLY, 0)?
-    defer std.os.close_quiet(move fd)
+    let read = try read_open(fd, mut info)
+    match move read {
+        .Ok(map) => Content { map: move map, fd: .Some(move fd) },
+        .Err(e) => {
+            std.os.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn read_open(fd: std.os.Fd, mut info: Option<std.sys.Stat>) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
     if info is .None { info = .Some(std.sys.stat_meta(fd.fstat()?)) }
     let size = if info is .Some(i) && i.kind is std.sys.FileKind.File { i.len } else { 0 }
     if size >= MAP_FROM { return fd.borrow().mmap_ro_fd(size)? }
@@ -133,8 +164,6 @@ pub fn read_pieces(a: Side, b: Side, bytes_only: bool, text: bool, mut x: std.by
         if x.len() == 0 || y.len() == 0 { return .Some(x.len() == y.len()) }
     }
 }
-
-pub fn close_map(move m: std.ReadMap) { let _ = try m.close() }
 
 /// Whether both sides are the same file on disk.
 pub fn same_file(a: Side, b: Side) -> bool {

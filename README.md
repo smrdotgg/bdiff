@@ -137,6 +137,8 @@ These tests run on every push:
 - [`tests/parity.py`](tests/parity.py) covers odd names, links, special files, unreadable files and
   binary files, and rebuilds files from thousands of random edits through GNU `patch`. `--minimal` must
   never write a longer diff than `diff --minimal`.
+- [`tests/parallel.py`](tests/parallel.py) compares files of several megabytes with 1, 3 and 8 tasks. The
+  output must be the same each time, and GNU `patch` must rebuild the new file from it.
 
 What differs:
 
@@ -159,9 +161,10 @@ and, on Linux, lld.
 ```sh
 blood build -o build/bdiff
 blood test
-python3 tests/options.py    # these three need GNU diff 3.10 and GNU patch
+python3 tests/options.py    # these need GNU diff 3.10 and GNU patch
 python3 tests/workflows.py
 python3 tests/parity.py
+python3 tests/parallel.py
 ```
 
 ## License

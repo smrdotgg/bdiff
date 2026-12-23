@@ -103,7 +103,8 @@ priv fn find_knot(a: [u8], b: [u8], from: u64, to: u64, ahead: i64, widely: bool
     let at = from
     let ends = b.len.to_i64() - a.len.to_i64()
     for t in 0..TRIES {
-        let x = next_line(a, at - 1, a.len)
+        // No further than `to`, because a line may be as long as the file.
+        let x = next_line(a, at - 1, std.num.min(to, a.len))
         if x >= to || x + PROBE > a.len { return .None }
         let p = a[x - 1..std.num.min(x + TRIAL, a.len)]
         let found: Option<u64> = .None
@@ -270,7 +271,9 @@ priv fn find_all(a: [u8], b: [u8], every: u64, files: Option<Files>) -> Vec<Knot
 /// to be `hint` bytes further than the old ones.
 priv fn Bench.find_part(mut r: Bench, a: [u8], b: [u8], every: u64, from: u64, count: u64, hint: i64) -> Vec<Knot> needs { std.os.Libc } {
     let to = std.num.min(from + PLACES, count)
-    let end = if to == count { a.len } else { next_line(a, (to + 1) * every - 1, a.len) }
+    let end = if to == count { a.len } else { next_line(a, (to + 1) * every - 1, (to + 2) * every) }
+    // The next part starts with a line that long.
+    if to < count && a[end - 1] != '\n' { end = a.len }
     let knots: Vec<Knot> = []
     let (ahead, missed, short): (i64, u64, u64) = (hint, 0, 0)
     let i = from

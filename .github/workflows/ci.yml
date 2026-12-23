@@ -32,6 +32,8 @@ jobs:
         run: python3 tests/options.py --rounds 12000 --jobs 4 --seed "$GITHUB_RUN_NUMBER"
       - name: Compare with GNU diff and rebuild files with GNU patch
         run: python3 tests/parity.py --rounds 200 --seed "$GITHUB_RUN_NUMBER"
+      - name: Compare large files with several tasks
+        run: python3 tests/parallel.py --rounds 60 --seed "$GITHUB_RUN_NUMBER"
       - name: Run programs that call diff
         if: runner.os == 'Linux'
         run: |

@@ -37,6 +37,7 @@ def start(cmd, out):
 
 
 def run(cmd, out):
+    if os.path.exists(out): os.unlink(out)  # so that no program pays for clearing the last output
     begin = time.perf_counter()
     _, status, use = os.wait4(start(cmd, out), 0)
     wall = time.perf_counter() - begin

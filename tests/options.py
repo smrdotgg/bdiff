@@ -108,14 +108,21 @@ def random_regex(r, depth=0):
         repeats = ["*", "*", "\\?", "\\{0,1\\}", "\\{,1\\}", "**"]
         # The C library copies a group that has to match more than once, and then finds places in it that
         # are not there: `\(.\(a\)*\b.\?\)\{2,\}` matches `_--`, but the same written out does not.
-        if not any(s in piece for s in spots[2:]): repeats += ["\\+", "\\{2\\}", "\\{1,2\\}", "\\{2,\\}"]
+        bare = piece
+        for a in atoms:
+            if a[0] == "[": bare = bare.replace(a, "")
+        if not any(s in bare for s in spots): repeats += ["\\+", "\\{2\\}", "\\{1,2\\}", "\\{2,\\}"]
         if r.random() < 0.4: text += r.choice(repeats)
     if r.random() < 0.2: text += "\\|" + random_regex(r, depth + 1)
     return text
 
 
+# How many of the random cases are about regular expressions alone.
+REGEX_SHARE = 0.2
+
+
 def random_case(r, root):
-    if r.random() < 0.2:
+    if r.random() < REGEX_SHARE:
         (root / "a").write_text("".join(r.choice(["a", "b", "a", "b", "1", "_", " ", ".", "*", "\u00e9"]) for _ in range(r.randint(0, 7))) + "\n"); (root / "b").write_bytes(b"")
         return ["-I", random_regex(r), "a", "b"], b"", {**ENV, "LC_ALL": r.choice(["C", UTF8])}
     a, b = make_files(r)
@@ -163,7 +170,7 @@ def fixed_cases(root):
         yield args, b"", ENV
     for r in ("\\)", "[[:foo:]]", "[b-a]", "a\\{2", "a\\{2,1\\}", "\\{1\\}", "*", "\\1", "\\(a\\)\\2", "[[:alpha:", "a\\{x\\}", "a\\{,2\\}b", "a\\{99999\\}", "\\(", "\\(\\)", "a**", "^*ab", "x\\|*", "\\+", "b\\?\\*", "[]a]b",
               "[^]a]", "a\\|", "\\(^a\\)", "a^b", "ab$x", "\\(ab*\\)$", "[\\n]", "\\wb", "a\\b", "\\<ab\\>", "\\`ab", "ab\\*\\'", "[a", "[.", "[[.a.]]b", "[[=a=]]b", "[[.space.]]", "ab\\*\\n", "\\.", "a\\Bb", "[a-]b", "", "[", "a\\", "x\nab",
-              "\\(a\\)\\(b\\).", "\\(a*\\)*b", "\\(a\\|b\\)\\{2\\}\\*", "\\W", "\\S\\{3\\}$", "[^a-z]$", "a.\\*", "^.\\{3\\}$", "^.\\{4\\}$", "\\(x\\)*ab", "[a", "A", "[[:upper:]]", "[^[:upper:][:digit:]]\\+\\*"):
+              "\\(a\\)\\(b\\).", "\\(a*\\)*b", "\\(a\\|b\\)\\{2\\}\\*", "\\W", "\\S\\{3\\}$", "[^a-z]$", "a.\\*", "^.\\{3\\}$", "^.\\{4\\}$", "\\(x\\)*ab", "[a", "A", "[[:upper:]]", "[^[:upper:][:digit:]]\\+\\*", "^^", "^^*ab", "\\(^^*a\\)", "x\\|^^*a", "^**a"):
         yield ["-I", r, "star", "none"], b"", ENV
         yield ["-u", "-F", r, "star", "c"], b"", ENV
     for r in ("^.\\{8\\}w", "\u00e9", "[[:alpha:]]\\{5\\} w", "^h\\w", "\u3042.", "\u3042$", "[^\u3042]$", "\\bw"):
@@ -204,7 +211,8 @@ def compare(bdiff, args, cwd, stdin, env):
     want = call(GNU, args, cwd, stdin, env)
     got = call(bdiff, args, cwd, stdin, env)
     if any(a in ("-", "/dev/stdin", "/dev/null") or a.endswith("-file=-") for a in args): want, got = without_now(want), without_now(got)
-    if want[0] == -1 or got[0] == -1: return "timed out: " + " and ".join(n for n, x in (("GNU diff", want), ("bdiff", got)) if x[0] == -1)
+    if got[0] == -1: return "timed out"
+    if want[0] == -1: return None  # GNU diff takes for ever with some regular expressions
     if want == got: return None
     if any(a.startswith("-") and "l" in a for a in args):  # the date at the top of a page
         want, got = (tuple(re.sub(rb"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d ", b"", x) if isinstance(x, bytes) else x for x in r) for r in (want, got))

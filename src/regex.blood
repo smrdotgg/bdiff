@@ -84,13 +84,13 @@ priv fn Parser.either(mut s: Parser, depth: u64) -> u64 fails { BadPattern } {
 
 priv fn Parser.branch(mut s: Parser, depth: u64) -> u64 fails { BadPattern } {
     let all: Option<u64> = .None
-    // A `*` with nothing before it, and a `^` anywhere else, stand for themselves.
+    // A `*` with nothing but a `^` before it, and a `^` anywhere but at the start, stand for themselves.
     let start = true
     while !s.at_end() {
         let c = s.p[s.at]
         let anchor = false
         let atom: u64 = 0
-        if c == '^' && start {
+        if c == '^' && all is .None {
             s.at += 1
             atom = s.add(Term.One { step: Step.At { spot: .LineStart } })
             anchor = true

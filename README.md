@@ -150,7 +150,7 @@ What differs:
   diffutils and ends in 3.10, for scripts that look there.
 - Messages are in English and directory entries are sorted by byte value, whatever the locale. GNU
   diff does that with `LC_ALL=C`. Characters are read as UTF-8 or, in other locales, as bytes.
-- Regular expressions with `\b`, `\<` or the like in a group that repeats, such as
+- Regular expressions with `^`, `\b` or the like in a group that repeats, such as
   `\(.\(a\)*\b.\?\)\{2,\}`, can match too much in GNU diff, because of a bug in the C library.
 - A large file must not shrink while bdiff reads it, because it is mapped.
 - `cmp`, `diff3` and `sdiff` are programs of their own and not part of bdiff.

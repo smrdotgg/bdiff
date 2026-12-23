@@ -3,7 +3,8 @@
 
   bench/run.py [CASE | generated | real]... [--runs N] [--tool NAME=PATH]... [--algorithms] [--report DIR]
 
-Runs alternate between the programs, and each row shows the fastest run. The number of changed lines
+The programs take turns, each with a few runs in a row, because the processor needs one or two to wake
+up after a pause or a program that uses one core. Each row shows the fastest run. The number of changed lines
 shows whether a program is fast only because its diff is longer. "Memory" is what the program
 allocates; the peak also counts pages of the input files that it maps, which the system can drop.
 """
@@ -25,6 +26,7 @@ CASES = {
     "linux": ("linux/a", "linux/b", "Linux 6.6 to 6.7, whole tree"),
 }
 REAL = ["sqlite", "linux"]
+IN_A_ROW = 5
 GROUPS = {"generated": [c for c in CASES if c not in REAL], "real": REAL}
 MEGABYTE = 1 << 20
 MAXRSS_UNIT = 1 if sys.platform == "darwin" else 1024
@@ -139,14 +141,15 @@ def main():
                     tools[f"bdiff {a}"] = [*tools["bdiff"], f"--{a}"]
                     if not o.no_rivals: tools[f"git {a}"] = [*tools["git diff"], f"--diff-algorithm={a}"]
             best, spent = {}, dict.fromkeys(tools, 0)
-            for turn in range(o.runs):
+            for i in range(0, o.runs, IN_A_ROW):
                 for name, cmd in tools.items():
-                    if spent[name] > 10 and turn >= 3: continue  # a slow program gets fewer runs
-                    r = run([*cmd, old, new], out)
-                    if r["status"] not in (0, 1): sys.exit(f"{name} failed on {case} with status {r['status']}")
-                    spent[name] += r["wall"]
-                    if turn == 0: r["lines"] = changed(out)
-                    if turn == 0 or r["wall"] < best[name]["wall"]: best[name] = {**best.get(name, {}), **r}
+                    for k in range(i, min(i + IN_A_ROW, o.runs)):
+                        if spent[name] > 10 and k >= 3: break  # a slow program gets fewer runs
+                        r = run([*cmd, old, new], out)
+                        if r["status"] not in (0, 1): sys.exit(f"{name} failed on {case} with status {r['status']}")
+                        spent[name] += r["wall"]
+                        if k == 0: r["lines"] = changed(out)
+                        if k == 0 or r["wall"] < best[name]["wall"]: best[name] = {**best.get(name, {}), **r}
             for name, cmd in tools.items(): best[name]["own"] = own_memory([*cmd, old, new], out)
             results[case] = best
             print(case)

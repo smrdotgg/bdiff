@@ -247,7 +247,7 @@ pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> O
         push_verdict(mut out, o, "Files ", a, b, " differ\n")
         return .Some(DIFFERENT)
     }
-    let alone = std.tasks.Tasks.width() == 1
+    let alone = std.tasks.Tasks.width() == 1 && !reads_pieces()
     // Several tasks are done with equal files sooner without a map.
     let equal_large = !same && !shows_all && exact && (!alone || o.brief) && !(o.format is .Ed || o.format is .ForwardEd)
         && a.info is .Some(x) && b.info is .Some(y) && x.kind is std.sys.FileKind.File && y.kind is std.sys.FileKind.File

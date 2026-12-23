@@ -28,32 +28,33 @@ CASES = {
 }
 REAL = ["sqlite", "linux"]
 IN_A_ROW = 5
+ONE_CORE = "bdiff on one core"  # as all the other programs
 GROUPS = {"generated": [c for c in CASES if c not in REAL], "real": REAL}
 MEGABYTE = 1 << 20
 MAXRSS_UNIT = 1 if sys.platform == "darwin" else 1024
 ENV = {**os.environ, "LC_ALL": "C", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
-def start(cmd, out):
-    return os.posix_spawn(cmd[0], cmd, ENV, file_actions=[
+def start(cmd, out, env=ENV):
+    return os.posix_spawn(cmd[0], cmd, env, file_actions=[
         (os.POSIX_SPAWN_OPEN, 1, out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)])
 
 
-def run(cmd, out):
+def run(cmd, out, env=ENV):
     if os.path.exists(out): os.unlink(out)  # so that no program pays for clearing the last output
     begin = time.perf_counter()
-    _, status, use = os.wait4(start(cmd, out), 0)
+    _, status, use = os.wait4(start(cmd, out, env), 0)
     wall = time.perf_counter() - begin
     return {"wall": wall, "cpu": use.ru_utime + use.ru_stime, "peak": use.ru_maxrss * MAXRSS_UNIT,
             "status": os.waitstatus_to_exitcode(status)}
 
 
-def own_memory(cmd, out):
+def own_memory(cmd, out, env=ENV):
     """Measures the memory a run allocates, without the files it maps."""
     if sys.platform == "darwin":
-        with open(out, "wb") as f: r = subprocess.run(["/usr/bin/time", "-l", *cmd], env=ENV, stdout=f, stderr=subprocess.PIPE, text=True)
+        with open(out, "wb") as f: r = subprocess.run(["/usr/bin/time", "-l", *cmd], env=env, stdout=f, stderr=subprocess.PIPE, text=True)
         return next(int(l.split()[0]) for l in r.stderr.splitlines() if l.endswith("peak memory footprint"))
-    pid, most = start(cmd, out), 0
+    pid, most = start(cmd, out, env), 0
     with open(f"/proc/{pid}/status", "rb", buffering=0) as f:
         while os.waitpid(pid, os.WNOHANG)[0] == 0:
             f.seek(0)
@@ -126,11 +127,12 @@ def main():
     if "same" in cases and not (C / "same.new").exists(): shutil.copyfile(C / "few.old", C / "same.new")
     mine = str(ROOT.parent / "build/bdiff")
     programs = {"bdiff": mine}
-    if not o.no_rivals: programs |= {"GNU diff": shutil.which("diff"), "git diff": shutil.which("git")}
+    if not o.no_rivals: programs |= {ONE_CORE: mine, "GNU diff": shutil.which("diff"), "git diff": shutil.which("git")}
     programs |= {n: os.path.abspath(path) for n, path in (spec.split("=", 1) for spec in o.tool)}
     git = ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-renames"]
     in_memory = "/dev/shm" if os.path.isdir("/dev/shm") else None  # some programs stop early on /dev/null
     if o.report: o.report = o.report.absolute()
+    envs = {ONE_CORE: {**ENV, "BLOOD_THREADS": "1"}}
     results = {}
     with tempfile.TemporaryDirectory(dir=in_memory) as tmp:
         os.chdir(tmp)
@@ -148,12 +150,12 @@ def main():
                 for name, cmd in tools.items():
                     for k in range(i, min(i + IN_A_ROW, o.runs)):
                         if spent[name] > 10 and k >= 3: break  # a slow program gets fewer runs
-                        r = run([*cmd, old, new], out)
+                        r = run([*cmd, old, new], out, envs.get(name, ENV))
                         if r["status"] not in (0, 1): sys.exit(f"{name} failed on {case} with status {r['status']}")
                         spent[name] += r["wall"]
                         if k == 0: r["lines"] = changed(out)
                         if k == 0 or r["wall"] < best[name]["wall"]: best[name] = {**best.get(name, {}), **r}
-            for name, cmd in tools.items(): best[name]["own"] = own_memory([*cmd, old, new], out)
+            for name, cmd in tools.items(): best[name]["own"] = own_memory([*cmd, old, new], out, envs.get(name, ENV))
             results[case] = best
             print(case)
             for name, r in best.items():
@@ -163,7 +165,7 @@ def main():
         os.chdir(ROOT)
     if o.report:
         info = {"cpu": cpu_name(), "system": f"{platform.system()} {platform.machine()}", "runs": o.runs,
-                "versions": {n: version(path) for n, path in programs.items()}}
+                "versions": {n: version(path) for n, path in programs.items() if n != ONE_CORE}}
         o.report.mkdir(parents=True, exist_ok=True)
         (o.report / "report.md").write_text(markdown(info, results))
         (o.report / "results.json").write_text(json.dumps({**info, "results": results}, indent=1))

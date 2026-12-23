@@ -17,7 +17,7 @@ END = "<!-- end of table -->"
 
 
 def readme_table(jobs):
-    rows = ["| | bdiff | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |", "|:--|--:|--:|--:|--:|--:|--:|"]
+    rows = ["| | bdiff | bdiff on one core | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |", "|:--|--:|--:|--:|--:|--:|--:|--:|"]
     for job in jobs:
         for case, row in job["results"].items():
             times = [f"**{time_text(r['wall'])}**" if is_fastest(r, row) else time_text(r["wall"]) for r in row.values()]

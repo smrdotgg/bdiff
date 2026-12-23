@@ -1,5 +1,9 @@
 namespace bdiff
 
+/// How much longer a window gets when it settles nothing. A larger step repeats less work, and a
+/// smaller one wastes less memory.
+priv const GROWTH: u64 = 16
+
 /// What `compare` may trade for speed or shape.
 @derive(Copy)
 pub struct Search {
@@ -54,7 +58,7 @@ priv fn search_nearby(t: Texts, method: Method, first_window: u64, mut script: S
         let size = first_window
         let more = false
         while !search_window(t, mut window, mut script, mut from, size, more, method, size == WINDOW_LIMIT) {
-            size = std.num.min(size * 4, WINDOW_LIMIT)
+            size = std.num.min(size * GROWTH, WINDOW_LIMIT)
             more = true
         }
         if from.x == t.a_end && from.y == t.b_end { return }

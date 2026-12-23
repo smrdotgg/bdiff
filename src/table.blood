@@ -124,6 +124,7 @@ priv fn zero_slots(mut slots: Vec<u64>, n: u64) {
 
 /// Appends to `starts` every line start in `d[base + from..base + to]` after the first, then the
 /// end. `from` is a line start that `starts` already holds.
+@overflow(wrap)
 priv fn scan_lines(d: [u8], base: u64, from: u64, to: u64, mut starts: Vec<u32>) {
     let i = from
     while i + 64 <= to {
@@ -183,6 +184,7 @@ priv fn Table.make_room(mut t: Table, more: u64) {
 
 /// Looks up the lines of `l` that have no id yet. One that is not in the table gets the next free id
 /// if `adds` is set, and otherwise zero.
+@overflow(wrap)
 priv fn name_lines(mut slots: Vec<u64>, bits: u64, mut seen: Vec<u8>, mut batch: Vec<u64>, d: [u8], base: u64, mut l: Lines, here: u8, adds: bool) {
     let mask = (1u64 << bits) - 1
     let lines = l.starts.len() - 1
@@ -223,6 +225,7 @@ priv fn name_lines(mut slots: Vec<u64>, bits: u64, mut seen: Vec<u8>, mut batch:
 }
 
 /// Lists the lines the other window has too. No edit script can keep the rest.
+@overflow(wrap)
 priv fn keep_shared(mut l: Lines, seen: Vec<u8>, there: u8) {
     l.kept.clear()
     l.kept_ids.clear()

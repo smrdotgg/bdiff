@@ -97,6 +97,48 @@ pub fn push_shell_word(mut out: std.bytes.Bytes, word: [u8]) {
     out.push_byte('\'')
 }
 
+/// Output made in one go, small enough that clearing its room costs little.
+priv const BLOCK: u64 = 4096
+/// Text shorter than this goes line by line.
+priv const BLOCK_FROM: u64 = 256
+
+/// Appends whole lines from the start of `d`, each after the one or two bytes of `mark`, and gives
+/// the bytes of `d` they took. That leaves a line that ends in the last 32 bytes or does not fit
+/// the block. One pass finds the end of a line and copies it.
+@overflow(wrap)
+priv fn push_block(mut buf: std.bytes.Bytes, d: [u8], mark: [u8]) -> u64 {
+    let used = buf.len()
+    // A vector and a mark may go this far past the block.
+    buf.resize(used + BLOCK + 64, 0)
+    let room = buf.slice_mut(used, used + BLOCK + 64)
+    let first = mark[0]
+    let last = mark[mark.len - 1]
+    let (at, to): (u64, u64) = (0, mark.len)
+    let (done_at, done_to): (u64, u64) = (0, 0)
+    room[0] = first
+    room[mark.len - 1] = last
+    while at + 32 <= d.len && to < BLOCK {
+        let v = std.simd.u8x32.load(d, at)
+        std.simd.u8x32.store(v, mut room, to)
+        let newline = (v == '\n').bitmask()
+        if newline == 0 {
+            at += 32
+            to += 32
+            continue
+        }
+        let n = newline.trailing_zeros().to_u64() + 1
+        at += n
+        to += n
+        done_at = at
+        done_to = to
+        room[to] = first
+        room[to + mark.len - 1] = last
+        to += mark.len
+    }
+    buf.truncate(used + done_to)
+    done_at
+}
+
 /// Writes the lines of `d[from..from + bytes]`, each after `mark`.
 priv fn push_lines(mut out: Out, d: [u8], from: u64, bytes: u64, mark: str, color: str)
     needs { std.sys.Stdio } fails { std.sys.IoError }
@@ -105,6 +147,14 @@ priv fn push_lines(mut out: Out, d: [u8], from: u64, bytes: u64, mark: str, colo
     let end = from + bytes
     let paint = out.color && color.len() > 0
     while at < end {
+        if end - at >= BLOCK_FROM && !paint {
+            let took = push_block(mut out.buf, d[at..end], mark)
+            if took > 0 {
+                at += took
+                if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
+                continue
+            }
+        }
         let next = next_line(d, at, end)
         let ended = d[next - 1] == '\n'
         if paint { out.buf.push_str(color) }

@@ -57,23 +57,28 @@ priv fn equal_blocks(a: [u8], x: u64, b: [u8], y: u64, n: u64, mut lines: u64) -
     while equal && i + 128 <= n {
         // Counts newlines in every byte of a vector, as often as the byte has room for.
         let counts = std.simd.u8x32.splat(0)
-        let stop = i + std.num.min((n - i) / 128, 63) * 128
-        while i < stop {
-            let a0 = std.simd.u8x32.load(a, x + i)
-            let a1 = std.simd.u8x32.load(a, x + i + 32)
-            let a2 = std.simd.u8x32.load(a, x + i + 64)
-            let a3 = std.simd.u8x32.load(a, x + i + 96)
-            let d = (a0 ^ std.simd.u8x32.load(b, y + i))
-                | (a1 ^ std.simd.u8x32.load(b, y + i + 32))
-                | (a2 ^ std.simd.u8x32.load(b, y + i + 64))
-                | (a3 ^ std.simd.u8x32.load(b, y + i + 96))
+        let len = std.num.min((n - i) / 128, 63) * 128
+        let p = a[x + i..x + i + len]
+        let q = b[y + i..y + i + len]
+        let k: u64 = 0
+        // Asking for both lengths spares a check for every load.
+        while k + 128 <= p.len && k + 128 <= q.len {
+            let a0 = std.simd.u8x32.load(p, k)
+            let a1 = std.simd.u8x32.load(p, k + 32)
+            let a2 = std.simd.u8x32.load(p, k + 64)
+            let a3 = std.simd.u8x32.load(p, k + 96)
+            let d = (a0 ^ std.simd.u8x32.load(q, k))
+                | (a1 ^ std.simd.u8x32.load(q, k + 32))
+                | (a2 ^ std.simd.u8x32.load(q, k + 64))
+                | (a3 ^ std.simd.u8x32.load(q, k + 96))
             if (d != 0u8).bitmask() != 0 {
                 equal = false
                 break
             }
             counts += ones(a0 == '\n') + ones(a1 == '\n') + ones(a2 == '\n') + ones(a3 == '\n')
-            i += 128
+            k += 128
         }
+        i += k
         lines += sum(counts)
     }
     i

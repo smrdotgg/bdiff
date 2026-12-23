@@ -75,8 +75,8 @@ patch -p1 < my.patch
 3. Where the files differ too much for that, bdiff hashes a window of lines, starting at 1 MB so that
    its table fits in the processor's cache. After a long run of equal lines it goes back to step 2.
 4. Within a window, a bidirectional Myers search handles small changes and a bit-parallel table
-   handles dense ones. Rewrites too large for a table are split at lines that occur once, or crossed
-   with overlapping tables.
+   handles dense ones. Rewrites too large for a table are split at lines, or runs of lines, that occur
+   once in each file, or else crossed with overlapping tables.
 5. Equal hashes are never trusted. Lines count as unchanged only after their bytes compare equal, so
    a collision can make a diff longer but not wrong.
 6. Directories are compared on all cores, and the output keeps its order. `BLOOD_THREADS=1` turns

@@ -41,6 +41,50 @@ priv const MANY: u32 = 0xffff_ffff
 /// Sides of the exact tables that cross a rectangle too large for one.
 priv const STRIDE: u64 = 8192
 
+/// Where a run of lines ends in each list, counting from one: zero for nowhere, or `MANY`.
+@derive(Copy)
+priv struct Places { hash: u64, x: u32, y: u32 }
+
+/// How `split_at_runs` ended.
+@derive(Copy, Eq)
+priv enum Runs {
+    Split
+    /// Not enough runs occur once on each side. Longer ones may.
+    TooFew
+    /// The two sides share no run of this size.
+    Nothing
+}
+
+/// The hash of the last `size` ids, updated one id at a time.
+@derive(Copy)
+priv struct Roll { size: u64, hash: u64, drop: u64 }
+
+priv const ROLL: u64 = 0x9e37_79b9_7f4a_7c15
+
+@overflow(wrap)
+priv fn Roll.new(size: u64) -> Roll {
+    let drop: u64 = 1
+    for _ in 0..size { drop *= ROLL }
+    Roll { size, hash: 0, drop }
+}
+
+/// Takes in `ids[i]`, the next one after `from`, and tells whether `size` of them are in.
+@inline
+@overflow(wrap)
+priv fn Roll.add(mut r: Roll, ids: [u32], from: u64, i: u64) -> bool {
+    r.hash = r.hash * ROLL + ids[i].to_u64() + 1
+    if i - from >= r.size { r.hash -= r.drop * (ids[i - r.size].to_u64() + 1) }
+    i - from + 1 >= r.size
+}
+
+/// The slot of `hash`, or the free one where it belongs.
+@inline
+priv fn find_place(places: [Places], bits: u64, hash: u64) -> u64 {
+    let i = (hash ^ (hash >> 32)).wrapping_mul(ROLL) >> (64 - bits)
+    while places[i].x != 0 && places[i].hash != hash { i = (i + 1) & (places.len - 1) }
+    i
+}
+
 /// Finds common subsequences of two id lists. Holds only scratch space, so reuse it.
 pub struct Graph {
     pub matches: Vec<Match>
@@ -57,6 +101,7 @@ pub struct Graph {
     priv masks: Vec<u64>
     priv next_old: Vec<u32>
     priv pairs: Vec<Match>
+    priv places: Vec<Places>
     priv piles: Vec<u32>
     priv links: Vec<u32>
 }
@@ -64,7 +109,7 @@ pub struct Graph {
 pub fn Graph.new() -> Graph {
     Graph {
         matches: [], tasks: [], ahead: [], behind: [], in_old: [], in_new: [],
-        bits: [], masks: [], next_old: [], pairs: [], piles: [], links: [],
+        bits: [], masks: [], next_old: [], pairs: [], places: [], piles: [], links: [],
     }
 }
 
@@ -145,6 +190,13 @@ priv fn Graph.step(mut g: Graph, xs: [u32], ys: [u32], t: Task, method: Method) 
         }
         // A few unique lines may only mark something that moved, so ask for more than a few.
         if g.split_at_unique(xs, ys, x0, x1, y0, y1, std.num.min(n, m) / 32) { return }
+        for size in [8u64, 16, 32] {
+            match g.split_at_runs(xs, ys, x0, x1, y0, y1, size, std.num.min(n, m) / 32) {
+                .Split => return,
+                .Nothing => break,
+                .TooFew => {},
+            }
+        }
         g.cross(xs, ys, x0, x1, y0, y1)
         return
     }
@@ -455,6 +507,48 @@ priv fn Graph.split_at_unique(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u
     }
     for x in x0..x1 { g.in_old[xs[x].to_u64()] = 0 }
     for y in y0..y1 { g.in_new[ys[y].to_u64()] = 0 }
+    g.split_at_pairs(x0, x1, y0, y1, least)
+}
+
+/// Splits at runs of `size` lines found once on each side, as `split_at_unique` does at lines.
+/// Files with few different lines have such runs where they have no unique line.
+priv fn Graph.split_at_runs(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64, size: u64, least: u64) -> Runs {
+    if x1 - x0 < size || y1 - y0 < size { return .Nothing }
+    let bits: u64 = 4
+    while (1u64 << bits) < (x1 - x0) * 2 { bits += 1 }
+    g.places = Vec.filled(1u64 << bits, Places { hash: 0, x: 0, y: 0 })
+    let roll = Roll.new(size)
+    for x in x0..x1 {
+        if !roll.add(xs, x0, x) { continue }
+        let i = find_place(g.places, bits, roll.hash)
+        g.places[i].hash = roll.hash
+        g.places[i].x = if g.places[i].x == 0 { (x + 1).to_u32() } else { MANY }
+    }
+    let common = false
+    roll = Roll.new(size)
+    for y in y0..y1 {
+        if !roll.add(ys, y0, y) { continue }
+        let i = find_place(g.places, bits, roll.hash)
+        if g.places[i].x == 0 { continue }
+        common = true
+        g.places[i].y = if g.places[i].y == 0 { (y + 1).to_u32() } else { MANY }
+    }
+    if !common { return .Nothing }
+    g.pairs.clear()
+    roll = Roll.new(size)
+    for x in x0..x1 {
+        if !roll.add(xs, x0, x) { continue }
+        let p = g.places[find_place(g.places, bits, roll.hash)]
+        // The ids settle whether the runs are equal, whatever their hashes say.
+        if p.x != MANY && p.y != 0 && p.y != MANY && xs[x] == ys[p.y.to_u64() - 1] {
+            g.pairs.push(Match { x: x.to_u32(), y: p.y - 1, len: 1 })
+        }
+    }
+    if g.split_at_pairs(x0, x1, y0, y1, least) { Runs.Split } else { Runs.TooFew }
+}
+
+/// Splits at the longest list of `pairs` in order on both sides, if it has at least `least`.
+priv fn Graph.split_at_pairs(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64, least: u64) -> bool {
     if g.pairs.len() == 0 || g.pairs.len() < least { return false }
     // Patience sorting: pile `i` ends with the pair that closes the best list of length `i + 1`.
     g.piles.clear()

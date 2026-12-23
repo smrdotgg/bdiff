@@ -139,3 +139,23 @@ test "Minimal is never longer than the others" (seed: u64) {
         }
     }
 }
+
+test "a long insertion between repeated lines keeps the rest aligned" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let kinds = 2 + r.below(60)
+    let a = random_text(mut r, 14000, kinds)
+    let b = std.bytes.Bytes.new()
+    let known: u64 = 5000
+    let middle = next_line(a, a.len() / 3, a.len())
+    let at: u64 = 0
+    while at < a.len() {
+        if at == middle { for _ in 0..5000u64 { b.push_str("line ${1 + r.below(kinds)}\n") } }
+        let end = next_line(a, at, a.len())
+        if r.below(40) == 0 { known += 1 } else { b.push_bytes(a.view_of()[at..end]) }
+        at = end
+    }
+    let s = compare(a, b.view_of(), Search {})
+    // The edits made here are one way to do it, so a good script is hardly longer.
+    assert changed_lines(s.old) + changed_lines(s.new) <= known + known / 20
+    assert rebuild(a, b.view_of(), s).view_of().eq(b.view_of())
+}

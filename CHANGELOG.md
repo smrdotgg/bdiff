@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1
+
+- Files made of a few repeated lines, with a large part inserted, get diffs up to four times shorter.
+- Heavily changed files compare about 10% faster and take less memory.
+
+Install or update with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/bdiff/main/install.sh | sh
+```
+
 ## 0.1.0
 
 The first release.

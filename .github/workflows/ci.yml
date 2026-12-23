@@ -30,3 +30,6 @@ jobs:
       - run: blood build -o build/bdiff
       - name: Compare with GNU diff and rebuild files with GNU patch
         run: python3 tests/parity.py --rounds 200 --seed "$GITHUB_RUN_NUMBER"
+      - name: Compare files beyond 4 GiB
+        if: runner.os == 'Linux'
+        run: python3 tests/large.py

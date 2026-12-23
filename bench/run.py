@@ -45,8 +45,10 @@ def run(cmd, out):
 
 
 def own_memory(cmd, out):
-    """Samples the memory a run allocates. Linux only."""
-    if sys.platform != "linux": return None
+    """Measures the memory a run allocates, without the files it maps."""
+    if sys.platform == "darwin":
+        with open(out, "wb") as f: r = subprocess.run(["/usr/bin/time", "-l", *cmd], env=ENV, stdout=f, stderr=subprocess.PIPE, text=True)
+        return next(int(l.split()[0]) for l in r.stderr.splitlines() if l.endswith("peak memory footprint"))
     pid, most = start(cmd, out), 0
     with open(f"/proc/{pid}/status", "rb", buffering=0) as f:
         while os.waitpid(pid, os.WNOHANG)[0] == 0:

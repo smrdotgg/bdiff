@@ -3,16 +3,17 @@
 
   gh run download RUN -D DIR && bench/publish.py DIR
 
-DIR holds one directory per job, bench-<runner>-<inputs>, each with the results.json that
-bench/run.py --report writes. The README shows the x86-64 Linux numbers.
+DIR holds one directory per job, bench-<machine>-<inputs>, each with the results.json that
+bench/run.py --report writes. The README shows the machines that have a table in it.
 """
 import json, sys
 from pathlib import Path
 from run import CASES, MEGABYTE, is_fastest, markdown, time_text
 
 ROOT = Path(__file__).parent
-PLATFORMS = {"ubuntu-24.04": "linux-x86_64", "ubuntu-24.04-arm": "linux-arm64", "macos-15": "macos-arm64"}
-START, END = "<!-- benchmark table -->", "<!-- end of benchmark table -->"
+PLATFORMS = {"ubuntu-24.04": "linux-x86_64", "ubuntu-24.04-arm": "linux-arm64", "macos-15": "macos-arm64",
+             "macbook": "macbook-m4-pro"}
+END = "<!-- end of table -->"
 
 
 def readme_table(jobs):
@@ -34,12 +35,12 @@ def main():
         text = f"# {platform}\n\n" + "\n".join(markdown(j, j["results"]).replace("### ", "## ") for j in jobs)
         (ROOT / "results").mkdir(exist_ok=True)
         (ROOT / f"results/{platform}.md").write_text(text)
-        if platform == "linux-x86_64":
-            readme = ROOT.parent / "README.md"
-            before, rest = readme.read_text().split(START)
+        readme, start = ROOT.parent / "README.md", f"<!-- table: {platform} -->"
+        before, found_start, rest = readme.read_text().partition(start)
+        if found_start:
             cpus = " and ".join(dict.fromkeys(j["cpu"] for j in jobs))
-            table = f"{START}\n{readme_table(jobs)}\n\nMeasured on {cpus}.\n{END}"
-            readme.write_text(before + table + rest.split(END)[1])
+            table = f"{start}\n{readme_table(jobs)}\n\nMeasured on {cpus}.\n"
+            readme.write_text(before + table + rest[rest.index(END):])
 
 
 if __name__ == "__main__":

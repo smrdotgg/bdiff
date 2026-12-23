@@ -19,7 +19,27 @@ glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9).
 
 ## Benchmarks
 
-<!-- benchmark table -->
+### MacBook Pro, M4 Pro
+
+<!-- table: macbook-m4-pro -->
+| | bdiff | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
+|:--|--:|--:|--:|--:|--:|--:|
+| 90 MB, equal | **10.8 ms** | 46.8 ms | 148 ms | 11.9 ms | 1.3 MB | 172.0 MB |
+| 90 MB, 10 lines changed | **10.9 ms** | 200 ms | 802 ms | 16.6 ms | 1.5 MB | 328.4 MB |
+| 90 MB, 1% of lines changed | **20.6 ms** | 259 ms | 794 ms | 24.7 ms | 3.1 MB | 355.2 MB |
+| 12 MB, every other line changed | 21.5 ms | 45.7 ms | 143 ms | **20.1 ms** | 17.4 MB | 51.7 MB |
+| 18 MB, nothing in common | 20.5 ms | 64.3 ms | 226 ms | **16.7 ms** | 11.7 MB | 77.5 MB |
+| 12 MB, blocks in a new order | **14.9 ms** | 857 ms | 400 ms | 744 ms | 7.4 MB | 49.7 MB |
+| 60,000 lines, 40 different ones | **14.8 ms** | 591 ms | 118 ms | 503 ms | 18.0 MB | 7.1 MB |
+| SQLite 3.44 to 3.50, one 9 MB file | **14.6 ms** | 51.5 ms | 90.7 ms | 15.1 ms | 10.3 MB | 44.3 MB |
+| Linux 6.6 to 6.7, whole tree | **3.63 s** | 5.52 s | 15.03 s | 4.61 s | 39.7 MB | 173.1 MB |
+
+Measured on Apple M4 Pro.
+<!-- end of table -->
+
+### Linux, GitHub runner
+
+<!-- table: linux-x86_64 -->
 | | bdiff | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
 |:--|--:|--:|--:|--:|--:|--:|
 | 90 MB, equal | 17.5 ms | 210 ms | 179 ms | **16.5 ms** | 0.1 MB | 170.8 MB |
@@ -33,17 +53,23 @@ glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9).
 | Linux 6.6 to 6.7, whole tree | **671 ms** | 2.82 s | 15.26 s | 1.49 s | 28.0 MB | 58.8 MB |
 
 Measured on AMD EPYC 7763 64-Core Processor and INTEL(R) XEON(R) PLATINUM 8573C.
-<!-- end of benchmark table -->
+<!-- end of table -->
 
-Every program wrote a unified diff to a file in memory. The numbers are the fastest of 11 runs on
-GitHub's hosted runners, which are shared machines; the best time and any within 3% of it are bold.
-"Memory" is what a program allocates. bdiff maps large files instead of copying them.
-The tree case uses all four cores of the runner, and everything else runs on one.
+### Notes
+
+Every program wrote a unified diff to a file, in memory on Linux and on the SSD on the Mac. The
+numbers are the fastest of 41 runs on the Mac and 11 on GitHub's runners, which are shared machines.
+Programs that need long for a case get fewer runs. The best time and any within 3% of it are bold.
+
+"Memory" is what a program allocates. bdiff maps large files instead of copying them. The tree case
+uses all cores, 12 on the Mac and 4 on the runner, and everything else runs on one. The Mac's disk
+ignores case in file names, so its Linux trees lack the few files whose names differ only in case.
 
 [Blood's own bdiff](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bdiff) is a separate
 program from the Blood repository.
 
-- All results, with diff sizes: [Linux x86-64](bench/results/linux-x86_64.md),
+- All results, with diff sizes: [MacBook Pro](bench/results/macbook-m4-pro.md),
+  [Linux x86-64](bench/results/linux-x86_64.md),
   [Linux arm64](bench/results/linux-arm64.md), [macOS arm64](bench/results/macos-arm64.md)
 - Run them yourself: `bench/corpus.py && bench/fetch.sh && bench/run.py`
 

@@ -92,6 +92,15 @@ pub fn Table.new() -> Table {
 /// One more than the largest id.
 pub fn Table.ids(t: Table) -> u64 { t.count }
 
+/// Gives back the memory of what is only for finding the lines that both windows have.
+pub fn Table.settle(mut t: Table) {
+    t.slots = []
+    t.old_marks = []
+    t.new_marks = []
+    t.old.hashes = []
+    t.new.hashes = []
+}
+
 /// Forgets all lines.
 pub fn Table.clear(mut t: Table) {
     clear_lines(mut t.old)

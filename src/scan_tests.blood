@@ -104,3 +104,28 @@ test "a last line without a newline matches only its twin" {
     assert match_tail("x\nb", 0, "y\nb", 0) == 1
     assert match_tail("xb\n", 0, "yb\n", 0) == 0
 }
+
+test "lines of one text that differ early are not equal" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (early, late): (u64, u64) = (0, 0)
+    for round in 0..300u64 {
+        // Copies of a few lines, some of them with one byte changed.
+        let kinds = [noise(mut r, 50, round % 2 == 0) for _ in 0..3u64]
+        let d: Vec<u8> = []
+        let starts: Vec<u64> = []
+        for _ in 0..12u64 {
+            starts.push(d.len())
+            for c in kinds[r.below(3)] { if c != '\n' { d.push(if r.below(60) == 0 { 'z' } else { c }) } }
+            d.push('\n')
+        }
+        for i in 1..starts.len() {
+            let (x, y) = (starts[i - 1], starts[i])
+            let equal = d[x..next_line(d, x, d.len())].eq(d[y..next_line(d, y, d.len())])
+            if differ_early(d, x, y) {
+                early += 1
+                assert !equal
+            } else if !equal { late += 1 }
+        }
+    }
+    assert early > 1000 && late < early
+}

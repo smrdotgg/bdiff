@@ -32,6 +32,8 @@ priv const STRETCH: u64 = 262_144
 priv const LOOK_LINES: u64 = 16_384
 /// Spans that one task records.
 priv const RECORD_SPANS: u64 = 4096
+/// The most items to ask memory for before it is known how many there are.
+pub const RESERVE_LIMIT: u64 = 4_194_304
 
 /// Compares both files as far as `a_to` and `b_to` by hashed lines, records what that settles and
 /// moves `from`. With `more`, the window grows from the last call instead of starting over. A window
@@ -47,6 +49,8 @@ pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Plac
         if !more { w.table.clear() }
         w.table.grow(t.a, from.x, a_to, t.b, from.y, b_to)
     }
+    // The memory of what only a larger window would need is of use to the steps that follow.
+    if whole { w.table.settle() }
     w.graph.solve(w.table.old.kept_ids, w.table.new.kept_ids, w.table.ids(), method)
     let equal = w.join_lines(t, from)
     let used = w.spans.len()
@@ -62,6 +66,8 @@ pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Plac
     let pen = Pen { x: 0, y: 0, unchanged: from.unchanged }
     if equal && used >= 2 * RECORD_SPANS { w.record_spans(from, used, mut pen, mut script) }
     else {
+        script.old.reserve(std.num.max(used + 1, script.old.len()))
+        script.new.reserve(std.num.max(used + 1, script.new.len()))
         for i in 0..used {
             let s = w.spans[i]
             keep_equal(t, w.table.old.starts, w.table.new.starts, from, s, equal, mut pen, mut script)
@@ -81,7 +87,8 @@ priv fn Window.join_lines(mut w: Window, t: Texts, from: Place) -> bool needs { 
     w.spans.clear()
     let lines: u64 = 0
     for m in w.graph.matches { lines += m.len.to_u64() }
-    if lines < 2 * LOOK_LINES || !w.alone {
+    if lines < 2 * LOOK_LINES || !w.alone || std.tasks.Tasks.width() == 1 {
+        w.spans.reserve(std.num.min(lines, RESERVE_LIMIT))
         line_spans(w.graph.matches, w.table.old.kept, w.table.new.kept, mut w.spans)
         return false
     }

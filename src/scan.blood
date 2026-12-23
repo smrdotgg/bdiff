@@ -184,6 +184,19 @@ pub fn differ_soon(a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64) -> 
     differ != 0 && (newline == 0 || newline.trailing_zeros() > differ.trailing_zeros())
 }
 
+/// `differ_soon` for the lines at `x` and `y` of one text and their first 32 bytes.
+@inline
+@overflow(wrap)
+pub fn differ_early(d: [u8], x: u64, y: u64) -> bool
+    requires x < d.len && y < d.len
+{
+    if x + 32 > d.len || y + 32 > d.len { return d[x] != d[y] }
+    let v = std.simd.u8x32.load(d, x)
+    let equal = (v == std.simd.u8x32.load(d, y)).bitmask()
+    let newline = (v == '\n').bitmask()
+    equal != std.u32.MAX && newline.trailing_zeros() >= (~equal).trailing_zeros()
+}
+
 /// The start of the line that ends at `at`, never before `from`. Both are line starts.
 pub fn prev_line(d: [u8], at: u64, from: u64) -> u64
     requires from < at && at <= d.len

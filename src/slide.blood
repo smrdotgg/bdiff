@@ -9,8 +9,10 @@ priv const SLIDE_RUNS: u64 = 1024
 /// `lo` and `hi` bound the bytes of `d` a run may move over.
 pub fn slide(d: [u8], mut runs: Vec<Run>, other: Vec<Run>, lo: u64, hi: u64) needs { std.tasks.Tasks } {
     let count = runs.len() / SLIDE_RUNS
-    if count >= 2 && slide_blocks(d, mut runs, other, lo, hi, count) { return }
-    runs = slide_block(d, runs, 0, runs.len(), other, lo, hi).runs
+    if count >= 2 && std.tasks.Tasks.width() > 1 && slide_blocks(d, mut runs, other, lo, hi, count) { return }
+    let all = runs.view_of_mut()
+    let slid = slide_runs(d, mut all, std.u64.MAX, other, lo, hi)
+    runs.truncate(slid.count)
 }
 
 /// `slide` with a task for each of `count` blocks. That works if no run comes to one of the next block or
@@ -31,7 +33,7 @@ pub fn slide_blocks(d: [u8], mut runs: Vec<Run>, other: [Run], lo: u64, hi: u64,
     let blocks = std.tasks.par_map_dynamic([i for i in 0..count], 1, { i => slide_block(d, from, cuts[i], cuts[i + 1], other, lo, hi) })
     for i in 0..count {
         let b = blocks[i]
-        if b.met_next || (i > 0 && blocks[i - 1].runs[blocks[i - 1].runs.len() - 1].unchanged >= b.lowest) { return false }
+        if b.slid.met_next || (i > 0 && blocks[i - 1].runs[blocks[i - 1].runs.len() - 1].unchanged >= b.slid.lowest) { return false }
     }
     let all: Vec<Run> = Vec.with_capacity(from.len)
     for b in blocks { all.append_copy(b.runs) }
@@ -39,27 +41,41 @@ pub fn slide_blocks(d: [u8], mut runs: Vec<Run>, other: [Run], lo: u64, hi: u64,
     true
 }
 
-/// Runs in their final places, with the fewest unchanged lines that one of them had before it on the way.
-/// `met_next` says that one came to the first run behind the block, which it did not join.
-pub struct Block { pub runs: Vec<Run>, pub lowest: u64, pub met_next: bool }
+/// Runs in their final places, and what is known about their way there.
+pub struct Block { pub runs: Vec<Run>, pub slid: Slid }
 
+/// How runs came to their final places: how many are left, the fewest unchanged lines that one of them had
+/// before it on the way, and whether one came to the run behind them, which it did not join.
+@derive(Copy)
+pub struct Slid { pub count: u64, pub lowest: u64, pub met_next: bool }
+
+/// Slides the runs from `from` to `to` as far as the others let them.
 pub fn slide_block(d: [u8], runs: [Run], from: u64, to: u64, other: [Run], lo: u64, hi: u64) -> Block {
-    let done: Vec<Run> = Vec.with_capacity(to - from)
+    let own = std.slice.to_vec(runs[from..to])
+    let all = own.view_of_mut()
+    let slid = slide_runs(d, mut all, if to < runs.len { runs[to].unchanged } else { std.u64.MAX }, other, lo, hi)
+    own.truncate(slid.count)
+    Block { runs: move own, slid }
+}
+
+/// Slides `runs` and leaves the results at their start. The run behind them has `behind` unchanged lines
+/// before it.
+priv fn slide_runs(d: [u8], mut runs: [Run], behind: u64, other: [Run], lo: u64, hi: u64) -> Slid {
     let lowest = std.u64.MAX
     let met_next = false
-    let next = from
-    let near = if from == 0 { 0 } else { find_run(other, runs[from].unchanged) }
-    while next < to {
+    // The first `done` runs are in place, and those from `next` on are still to come.
+    let (done, next): (u64, u64) = (0, 0)
+    let near = if runs.len == 0 { 0 } else { find_run(other, runs[0].unchanged) }
+    while next < runs.len {
         let r = runs[next]
         next += 1
         let beside: Option<u64> = .None
         loop {
             let count = r.count
             loop {
-                let n = done.len()
-                if n > 0 && done[n - 1].unchanged == r.unchanged {
-                    r = Run { count: done[n - 1].count + r.count, bytes: done[n - 1].bytes + r.bytes, ..done[n - 1] }
-                    done.truncate(n - 1)
+                if done > 0 && runs[done - 1].unchanged == r.unchanged {
+                    done -= 1
+                    r = Run { count: runs[done].count + r.count, bytes: runs[done].bytes + r.bytes, ..runs[done] }
                     continue
                 }
                 if r.at <= lo || !step_up(d, mut r, lo) { break }
@@ -67,13 +83,13 @@ pub fn slide_block(d: [u8], runs: [Run], from: u64, to: u64, other: [Run], lo: u
             lowest = std.num.min(lowest, r.unchanged)
             beside = if has_run(other, r.unchanged, mut near) { .Some(r.unchanged) } else { .None }
             loop {
-                if next < to && runs[next].unchanged == r.unchanged {
+                if next < runs.len && runs[next].unchanged == r.unchanged {
                     r.count += runs[next].count
                     r.bytes += runs[next].bytes
                     next += 1
                     continue
                 }
-                if next == to && to < runs.len && runs[to].unchanged == r.unchanged { met_next = true }
+                if next == runs.len && behind == r.unchanged { met_next = true }
                 if r.at + r.bytes >= hi || !step_down(d, mut r, hi) { break }
                 if has_run(other, r.unchanged, mut near) { beside = .Some(r.unchanged) }
             }
@@ -82,9 +98,10 @@ pub fn slide_block(d: [u8], runs: [Run], from: u64, to: u64, other: [Run], lo: u
         if beside is .Some(unchanged) {
             while r.unchanged > unchanged { let _ = step_up(d, mut r, lo) }
         }
-        done.push(r)
+        runs[done] = r
+        done += 1
     }
-    Block { runs: move done, lowest, met_next }
+    Slid { count: done, lowest, met_next }
 }
 
 /// The first of `runs` with at least `unchanged` unchanged lines before it.
@@ -125,7 +142,7 @@ priv fn step_up(d: [u8], mut r: Run, lo: u64) -> bool {
 @inline
 priv fn step_down(d: [u8], mut r: Run, hi: u64) -> bool {
     let end = r.at + r.bytes
-    if d[r.at] != d[end] { return false }
+    if differ_early(d, r.at, end) { return false }
     let first = next_line(d, r.at, end)
     let below = next_line(d, end, hi)
     if !std.bytes.eq(d[r.at..first], d[end..below]) { return false }

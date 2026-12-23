@@ -605,6 +605,7 @@ priv fn Graph.split_at_unique(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u
     note_places(mut g.in_old, xs, x0, x1)
     note_places(mut g.in_new, ys, y0, y1)
     g.pairs.clear()
+    g.pairs.reserve(std.num.min(std.num.min(x1 - x0, y1 - y0), RESERVE_LIMIT))
     for x in x0..x1 {
         let id = xs[x].to_u64()
         let y = g.in_new[id]
@@ -658,6 +659,8 @@ priv fn Graph.split_at_pairs(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64, l
     // Patience sorting: pile `i` ends with the pair that closes the best list of length `i + 1`.
     g.piles.clear()
     g.links.clear()
+    g.piles.reserve(g.pairs.len())
+    g.links.reserve(g.pairs.len())
     let last: u64 = 0
     for i in 0..g.pairs.len() {
         let y = g.pairs[i].y

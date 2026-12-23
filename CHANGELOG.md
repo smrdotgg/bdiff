@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.1
+
+Fixes a wrong diff, so please update from 0.3.0.
+
+- If a file of about 1 MB or more had no newline at its end and the new version had one, 0.3.0 wrote a diff
+  that left an extra blank line after `patch`. Earlier releases did not.
+- On one core, most large files compare 1.4 to 2 times as fast. Files with moved blocks or many
+  repeated lines are faster on all cores too.
+- Small files and small directories compare faster: bdiff no longer asks for the number of cores first.
+- With `BLOOD_THREADS=1`, large files are mapped as a whole. Tools that show memory count these pages, which
+  the system can drop, but bdiff allocates less than before.
+
+Install or update with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/bdiff/main/install.sh | sh
+```
+
 ## 0.3.0
 
 Most large files compare two to three times as fast as with 0.2.0.

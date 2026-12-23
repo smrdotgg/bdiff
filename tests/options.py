@@ -199,9 +199,9 @@ def fixed_cases(root):
 
 
 def without_now(result):
-    """The time of standard input is the current one, so only its form can be compared."""
+    """The time of standard input, and on macOS that of /dev/null, is the current one, so only its form can be compared."""
     code, out, err = result
-    return code, re.sub(rb"(?m)^((?:---|\+\+\+|\*\*\*) -\t).*?( [-+]\d{4})?$", rb"\1NOW\2", out), err
+    return code, re.sub(rb"(?m)^((?:---|\+\+\+|\*\*\*) (?:-|/dev/\w+)\t).*?( [-+]\d{4})?$", rb"\1NOW\2", out), err
 
 
 def comparable(args, env):

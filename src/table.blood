@@ -3,33 +3,50 @@
 // Test: src/table_tests.blood#lines get equal ids exactly when their bytes are equal
 namespace bdiff
 
-/// The id of a line the other file does not have.
-pub const NO_ID: u32 = 0xffff_ffff
-
 priv const K0: u64 = 0xa076_1d64_78bd_642f
 priv const K1: u64 = 0xe703_7ed1_a0b4_28db
 priv const K2: u64 = 0x8ebc_6af0_9c88_c6e3
+priv const K3: u64 = 0x5899_65cc_7537_4cc3
+
+/// Lines hashed before their ids are looked up. Splitting the two lets the processor run many
+/// lookups at once instead of waiting for each cache miss.
+priv const BATCH: u64 = 2048
+/// Size of an empty table as a power of two.
+priv const FIRST_BITS: u64 = 10
 
 @inline(always)
 priv fn fold(x: u64, y: u64) -> u64 { x.wrapping_mul(y) ^ x.mul_hi(y) }
 
-/// A 64-bit hash of `d[at..at + n]`.
+/// Mixes the 16 bytes at `i`.
+@inline(always)
+priv fn fold16(d: [u8], i: u64, key: u64, h: u64) -> u64 {
+    fold(std.bytes.load_u64_le(d, i) ^ key, std.bytes.load_u64_le(d, i + 8) ^ h)
+}
+
+/// A 64-bit hash of `d[at..at + n]`. Each range of lengths reads a fixed number of words, some of
+/// them twice, so that lines of about the same length take the same branches.
 @inline(always)
 @overflow(wrap)
 priv fn line_hash(d: [u8], at: u64, n: u64) -> u64 {
-    let x: u64 = 0
-    let y: u64 = 0
     let h = K0 ^ n
     if n > 16 {
-        let i = at
-        let last = at + n - 16
-        while i < last {
-            h = fold(std.bytes.load_u64_le(d, i) ^ K1, std.bytes.load_u64_le(d, i + 8) ^ h)
-            i += 16
+        let end = at + n
+        if n > 64 {
+            let i = at
+            while i + 64 < end {
+                h = fold16(d, i, K1, h) ^ fold16(d, i + 16, K2, h) ^ fold16(d, i + 32, K3, h).rotate_left(23) ^ fold16(d, i + 48, K0, h).rotate_left(41)
+                i += 64
+            }
+            return fold(fold16(d, end - 64, K1, h) ^ fold16(d, end - 48, K2, h), fold16(d, end - 32, K3, h) ^ fold16(d, end - 16, K0, h) ^ K1)
         }
-        x = std.bytes.load_u64_le(d, last)
-        y = std.bytes.load_u64_le(d, last + 8)
-    } else if n >= 8 {
+        if n > 32 {
+            return fold(fold16(d, at, K1, h) ^ fold16(d, at + 16, K2, h), fold16(d, end - 32, K3, h) ^ fold16(d, end - 16, K0, h) ^ K1)
+        }
+        return fold(fold16(d, at, K1, h), fold16(d, end - 16, K2, h) ^ K1)
+    }
+    let x: u64 = 0
+    let y: u64 = 0
+    if n >= 8 {
         x = std.bytes.load_u64_le(d, at)
         y = std.bytes.load_u64_le(d, at + n - 8)
     } else if n >= 4 {
@@ -42,161 +59,176 @@ priv fn line_hash(d: [u8], at: u64, n: u64) -> u64 {
 }
 
 /// One window of one file. `starts[i]` is where line `i` begins, counted from the window's first
-/// byte, with one more entry for the end. `ids` names each line, and `kept` lists the lines whose
-/// text the other window also has.
+/// byte, with one more entry for the end. `ids` names each line. `kept` lists the lines the other
+/// window also has, and `kept_ids` their ids.
 pub struct Lines {
     pub starts: Vec<u32>
     pub ids: Vec<u32>
     pub kept: Vec<u32>
+    pub kept_ids: Vec<u32>
 }
 
-/// Gives equal lines equal ids. A slot holds the top bits of a line's hash and its id plus one,
-/// so most lookups touch one cache line and never the text. Two different lines could share a
-/// hash, so callers compare the bytes before they trust a match.
+priv fn Lines.new() -> Lines { Lines { starts: [], ids: [], kept: [], kept_ids: [] } }
+
+/// Bits of `Table.seen`: the line occurs in this file. The next bit up says it does so repeatedly.
+priv const IN_OLD: u8 = 1
+priv const IN_NEW: u8 = 4
+
+/// Gives equal lines equal ids. The top bits of a line's hash choose a slot, and the slot holds as
+/// many of them as fit above the id, so most lookups touch one cache line and never the text. Two
+/// different lines could share those bits, so callers compare the text before they trust a match.
 pub struct Table {
     priv slots: Vec<u64>
-    priv id_bits: u64
+    /// The table uses `1 << bits` slots. The rest of `slots` waits for a larger window.
+    priv bits: u64
+    priv batch: Vec<u64>
+    /// Where each id occurs.
+    priv seen: Vec<u8>
     pub old: Lines
     pub new: Lines
-    /// How often each id occurs in the old and new window.
-    pub old_count: Vec<u32>
-    pub new_count: Vec<u32>
 }
 
 pub fn Table.new() -> Table {
-    Table {
-        slots: [], id_bits: 0,
-        old: Lines { starts: [], ids: [], kept: [] },
-        new: Lines { starts: [], ids: [], kept: [] },
-        old_count: [], new_count: [],
-    }
+    Table { slots: [], bits: 0, batch: Vec.filled(BATCH, 0), seen: [], old: Lines.new(), new: Lines.new() }
 }
 
-/// Makes `v` hold `n` copies of `x`, keeping its storage when that is large enough.
-priv fn refill<T: std.Copy>(mut v: Vec<T>, n: u64, move x: T) {
-    if v.len() < n {
-        v = Vec.filled(n, move x)
+/// Different lines seen so far.
+pub fn Table.ids(t: Table) -> u64 { t.seen.len() }
+
+/// Whether the line named `id` occurs exactly once in both windows.
+@inline
+pub fn Table.is_unique(t: Table, id: u32) -> bool { t.seen[id.to_u64()] == IN_OLD | IN_NEW }
+
+/// Forgets all lines.
+pub fn Table.clear(mut t: Table) {
+    t.bits = FIRST_BITS
+    zero_slots(mut t.slots, 1u64 << t.bits)
+    t.seen.clear()
+    clear_lines(mut t.old)
+    clear_lines(mut t.new)
+}
+
+priv fn clear_lines(mut l: Lines) {
+    l.starts.clear()
+    l.starts.push(0)
+    l.ids.clear()
+}
+
+/// Clears the first `n` slots, adding them if they are not there.
+priv fn zero_slots(mut slots: Vec<u64>, n: u64) {
+    if slots.len() < n {
+        slots = Vec.filled(n, 0)
         return
     }
-    v.truncate(n)
-    let all = v.view_of_mut()
-    all.fill(x)
+    let first = slots.slice_mut(0, n)
+    first.fill(0)
 }
 
-/// Fills `starts` with every line start in `d[from..to]`, then the end.
-priv fn scan_lines(d: [u8], from: u64, to: u64, mut starts: Vec<u32>) {
-    starts.clear()
-    starts.push(0)
+/// Appends to `starts` every line start in `d[base + from..base + to]` after the first, then the
+/// end. `from` is a line start that `starts` already holds.
+priv fn scan_lines(d: [u8], base: u64, from: u64, to: u64, mut starts: Vec<u32>) {
     let i = from
     while i + 64 <= to {
-        let lo = (std.simd.u8x32.load(d, i) == '\n').bitmask().to_u64()
-        let hi = (std.simd.u8x32.load(d, i + 32) == '\n').bitmask().to_u64()
+        let lo = (std.simd.u8x32.load(d, base + i) == '\n').bitmask().to_u64()
+        let hi = (std.simd.u8x32.load(d, base + i + 32) == '\n').bitmask().to_u64()
         let newline = lo | (hi << 32)
         while newline != 0 {
-            starts.push((i - from + newline.trailing_zeros() + 1).to_u32())
+            starts.push((i + newline.trailing_zeros() + 1).to_u32())
             newline &= newline - 1
         }
         i += 64
     }
     while i < to {
-        if d[i] == '\n' { starts.push((i - from + 1).to_u32()) }
+        if d[base + i] == '\n' { starts.push((i + 1).to_u32()) }
         i += 1
     }
-    let size = (to - from).to_u32()
+    let size = to.to_u32()
     if starts[starts.len() - 1] != size { starts.push(size) }
 }
 
-/// Splits both windows into lines and names them. Fewer than 4 GiB may be loaded at once.
-pub fn Table.load(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from: u64, b_to: u64)
+/// Reads on until the windows hold `a[a_from..a_to]` and `b[b_from..b_to]`. What earlier calls
+/// since `clear` read is kept, so a growing window costs one pass. Both windows end on line
+/// boundaries and stay below 4 GiB.
+pub fn Table.grow(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from: u64, b_to: u64)
     requires a_to - a_from < 0xffff_ffff && b_to - b_from < 0xffff_ffff
 {
-    scan_lines(a, a_from, a_to, mut t.old.starts)
-    scan_lines(b, b_from, b_to, mut t.new.starts)
-    let lines = t.old.starts.len() - 1
-    let bits: u64 = 10
-    while (1u64 << bits) < 2 * lines { bits += 1 }
-    t.id_bits = bits
-    refill(mut t.slots, 1u64 << bits, 0)
-    t.old_count.clear()
-    t.new_count.clear()
-    t.name_old(a, a_from)
-    t.name_new(b, b_from)
-    keep_shared(mut t.old, t.new_count)
-    keep_shared(mut t.new, t.old_count)
+    scan_lines(a, a_from, t.old.starts[t.old.starts.len() - 1].to_u64(), a_to - a_from, mut t.old.starts)
+    scan_lines(b, b_from, t.new.starts[t.new.starts.len() - 1].to_u64(), b_to - b_from, mut t.new.starts)
+    let lines = t.old.starts.len() + t.new.starts.len() - t.old.ids.len() - t.new.ids.len()
+    t.make_room(lines)
+    name_lines(mut t.slots, t.bits, mut t.seen, mut t.batch, a, a_from, mut t.old, IN_OLD)
+    name_lines(mut t.slots, t.bits, mut t.seen, mut t.batch, b, b_from, mut t.new, IN_NEW)
+    keep_shared(mut t.old, t.seen, IN_NEW)
+    keep_shared(mut t.new, t.seen, IN_OLD)
 }
 
-priv fn Table.name_old(mut t: Table, d: [u8], from: u64) {
-    let mask = (1u64 << t.id_bits) - 1
-    let n = t.old.starts.len() - 1
-    t.old.ids.clear()
-    t.old.ids.reserve(n)
-    let start = from
-    for i in 0..n {
-        let end = from + t.old.starts[i + 1].to_u64()
-        let h = line_hash(d, start, end - start)
-        let tag = h & ~mask
-        let slot = h & mask
-        let id: u64 = 0
-        loop {
-            let e = t.slots[slot]
-            if e == 0 {
-                id = t.old_count.len()
-                t.slots[slot] = tag | (id + 1)
-                t.old_count.push(0)
-                t.new_count.push(0)
-                break
-            }
-            if (e & ~mask) == tag {
-                id = (e & mask) - 1
-                break
-            }
-            slot = (slot + 1) & mask
-        }
-        t.old_count[id] += 1
-        t.old.ids.push(id.to_u32())
-        start = end
+/// Enlarges the table until `more` new ids leave a third of it free.
+priv fn Table.make_room(mut t: Table, more: u64) {
+    let bits = t.bits
+    while (1u64 << bits) * 2 < (t.seen.len() + more) * 3 { bits += 1 }
+    if bits == t.bits { return }
+    let old = std.mem.take(mut t.slots)
+    zero_slots(mut t.slots, 1u64 << bits)
+    let id_mask = (1u64 << t.bits) - 1
+    let new_mask = (1u64 << bits) - 1
+    for i in 0..id_mask + 1 {
+        let e = old[i]
+        if e == 0 { continue }
+        let slot = e >> (64 - bits)
+        while t.slots[slot] != 0 { slot = (slot + 1) & new_mask }
+        t.slots[slot] = (e & ~new_mask) | (e & id_mask)
     }
+    t.bits = bits
 }
 
-priv fn Table.name_new(mut t: Table, d: [u8], from: u64) {
-    let mask = (1u64 << t.id_bits) - 1
-    let n = t.new.starts.len() - 1
-    t.new.ids.clear()
-    t.new.ids.reserve(n)
-    let start = from
-    for i in 0..n {
-        let end = from + t.new.starts[i + 1].to_u64()
-        let h = line_hash(d, start, end - start)
-        let tag = h & ~mask
-        let slot = h & mask
-        let id = NO_ID
-        loop {
-            let e = t.slots[slot]
-            if e == 0 { break }
-            if (e & ~mask) == tag {
-                let found = (e & mask) - 1
-                t.new_count[found] += 1
-                id = found.to_u32()
-                break
-            }
-            slot = (slot + 1) & mask
+/// Looks up the lines of `l` that have no id yet, giving new ones the next free id.
+priv fn name_lines(mut slots: Vec<u64>, bits: u64, mut seen: Vec<u8>, mut batch: Vec<u64>, d: [u8], base: u64, mut l: Lines, here: u8) {
+    let mask = (1u64 << bits) - 1
+    let lines = l.starts.len() - 1
+    l.ids.reserve(lines - l.ids.len())
+    while l.ids.len() < lines {
+        let first = l.ids.len()
+        let n = std.num.min(BATCH, lines - first)
+        let start = base + l.starts[first].to_u64()
+        for i in 0..n {
+            let end = base + l.starts[first + i + 1].to_u64()
+            batch[i] = line_hash(d, start, end - start)
+            start = end
         }
-        t.new.ids.push(id)
-        start = end
+        for i in 0..n {
+            let h = batch[i]
+            let slot = h >> (64 - bits)
+            let id: u64 = 0
+            loop {
+                let e = slots[slot]
+                if e == 0 {
+                    id = seen.len()
+                    slots[slot] = (h & ~mask) | (id + 1)
+                    seen.push(0)
+                    break
+                }
+                if (e ^ h) & ~mask == 0 {
+                    id = (e & mask) - 1
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+            // The bit above `here` marks a second occurrence.
+            seen[id] |= here | ((seen[id] & here) << 1)
+            l.ids.push(id.to_u32())
+        }
     }
 }
 
-/// Drops lines the other window lacks: no edit script can keep them. `ids` shrinks to match.
-priv fn keep_shared(mut s: Lines, other_count: Vec<u32>) {
-    s.kept.clear()
-    let n: u64 = 0
-    for i in 0..s.ids.len() {
-        let id = s.ids[i]
-        if id != NO_ID && other_count[id.to_u64()] > 0 {
-            s.ids[n] = id
-            n += 1
-            s.kept.push(i.to_u32())
+/// Lists the lines the other window has too. No edit script can keep the rest.
+priv fn keep_shared(mut l: Lines, seen: Vec<u8>, there: u8) {
+    l.kept.clear()
+    l.kept_ids.clear()
+    for i in 0..l.ids.len() {
+        let id = l.ids[i]
+        if seen[id.to_u64()] & there != 0 {
+            l.kept_ids.push(id)
+            l.kept.push(i.to_u32())
         }
     }
-    s.ids.truncate(n)
 }

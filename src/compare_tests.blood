@@ -77,6 +77,10 @@ priv fn assert_rebuilds(a: [u8], b: [u8]) needs { std.test.Asserts } {
         assert rebuild(a, b, s).view_of().eq(b)
         assert s.is_empty() == a.eq(b)
     }
+    // Small windows reach the growing and restarting that large files need.
+    for window in [100u64, 3000] {
+        assert rebuild(a, b, compare(a, b, Search { window })).view_of().eq(b)
+    }
 }
 
 test "every script rebuilds the new file" (seed: u64) {

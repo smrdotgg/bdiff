@@ -34,6 +34,11 @@ priv const DEPTH_LIMIT: u64 = 256
 /// Lines more frequent than this never start a histogram split.
 priv const COMMON_LINE: u32 = 64
 
+/// Stands for several places where one was asked for.
+priv const MANY: u32 = 0xffff_ffff
+/// Sides of the exact tables that cross a rectangle too large for one.
+priv const STRIDE: u64 = 8192
+
 /// Finds common subsequences of two id lists. Holds only scratch space, so reuse it.
 pub struct Graph {
     pub matches: Vec<Match>
@@ -119,7 +124,7 @@ priv fn Graph.step(mut g: Graph, xs: [u32], ys: [u32], t: Task, method: Method) 
     let n = x1 - x0
     let m = y1 - y0
     if n == 0 || m == 0 { return }
-    if method is .Patience && g.split_at_unique(xs, ys, x0, x1, y0, y1) { return }
+    if method is .Patience && g.split_at_unique(xs, ys, x0, x1, y0, y1, 1) { return }
     if method is .Histogram && g.split_at_rare(xs, ys, x0, x1, y0, y1) { return }
     if n <= WORD {
         g.solve_word(xs, ys, x0, x1, y0, y1)
@@ -127,14 +132,17 @@ priv fn Graph.step(mut g: Graph, xs: [u32], ys: [u32], t: Task, method: Method) 
     }
     let words = (n + WORD - 1) / WORD * m
     let small = words <= TABLE_WORDS
-    let limit = if small { 16 + words.isqrt() } else if method is .Minimal { std.u64.MAX } else { DEPTH_LIMIT }
+    let limit = if small { 16 + words.isqrt() / 2 } else if method is .Minimal { std.u64.MAX } else { DEPTH_LIMIT }
     let cut = g.find_cut(xs, ys, x0, x1, y0, y1, limit)
     if !cut.exact {
         if small {
             solve_bits(mut g, xs, ys, x0, x1, y0, y1)
             return
         }
-        if g.split_at_unique(xs, ys, x0, x1, y0, y1) { return }
+        // A few unique lines may only mark something that moved, so ask for more than a few.
+        if g.split_at_unique(xs, ys, x0, x1, y0, y1, std.num.min(n, m) / 32) { return }
+        g.cross(xs, ys, x0, x1, y0, y1)
+        return
     }
     g.later(cut.x, x1, cut.y, y1)
     g.later(x0, cut.x, y0, cut.y)
@@ -312,6 +320,34 @@ priv fn solve_bits(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64
     g.walk_bits(x0, x1, y0, y1, width)
 }
 
+/// Crosses a large rectangle in overlapping exact tables. Each one keeps the first half of its
+/// path, where the lines beyond its far corner can no longer matter much.
+priv fn Graph.cross(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64) {
+    let resume = g.tasks.len()
+    let (x, y) = (x0, y0)
+    while x < x1 && y < y1 {
+        let to_x = std.num.min(x1, x + STRIDE)
+        let to_y = std.num.min(y1, y + STRIDE)
+        solve_bits(mut g, xs, ys, x, to_x, y, to_y)
+        let last = to_x == x1 && to_y == y1
+        let middle = x + y + STRIDE
+        let (next_x, next_y) = (std.num.min(x1, x + STRIDE / 2), std.num.min(y1, y + STRIDE / 2))
+        while g.tasks.len() > resume {
+            let .Some(t) = (try g.tasks.pop()).ok() else { break }
+            if !last && t.x0 + t.y0 >= middle {
+                g.tasks.truncate(resume)
+                break
+            }
+            add_match(mut g, t.x0, t.y0, t.x1 - t.x0)
+            next_x = t.x1
+            next_y = t.y1
+        }
+        if last { return }
+        x = next_x
+        y = next_y
+    }
+}
+
 /// Points `in_old` at the last place of each id in `xs[x0..x1]` and links each place to the one
 /// before it, counting from one so that zero means none.
 priv fn Graph.index_old(mut g: Graph, xs: [u32], x0: u64, x1: u64) {
@@ -352,29 +388,28 @@ priv fn Graph.walk_bits(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64, width:
     g.later_match(x0 + x, y0 + y, run)
 }
 
-/// Notes in `seen` where each id of `ids[from..to]` occurs: its index plus one, or `NO_ID` when
-/// there are several.
+/// Notes in `seen` where each id of `ids[from..to]` occurs: its index plus one, or `MANY`.
 priv fn note_places(mut seen: Vec<u32>, ids: [u32], from: u64, to: u64) {
     for i in from..to {
         let id = ids[i].to_u64()
-        seen[id] = if seen[id] == 0 { (i + 1).to_u32() } else { NO_ID }
+        seen[id] = if seen[id] == 0 { (i + 1).to_u32() } else { MANY }
     }
 }
 
 /// Splits at the lines found once on each side, keeping the longest list of them that is in order
-/// on both. Reports whether there were any.
-priv fn Graph.split_at_unique(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64) -> bool {
+/// on both. Reports whether there were at least `least` in it, and otherwise does nothing.
+priv fn Graph.split_at_unique(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64, least: u64) -> bool {
     note_places(mut g.in_old, xs, x0, x1)
     note_places(mut g.in_new, ys, y0, y1)
     g.pairs.clear()
     for x in x0..x1 {
         let id = xs[x].to_u64()
         let y = g.in_new[id]
-        if g.in_old[id] != NO_ID && y != 0 && y != NO_ID { g.pairs.push(Match { x, y: y.to_u64() - 1, len: 1 }) }
+        if g.in_old[id] != MANY && y != 0 && y != MANY { g.pairs.push(Match { x, y: y.to_u64() - 1, len: 1 }) }
     }
     for x in x0..x1 { g.in_old[xs[x].to_u64()] = 0 }
     for y in y0..y1 { g.in_new[ys[y].to_u64()] = 0 }
-    if g.pairs.len() == 0 { return false }
+    if g.pairs.len() == 0 || g.pairs.len() < least { return false }
     // Patience sorting: pile `i` ends with the pair that closes the best list of length `i + 1`.
     g.piles.clear()
     g.links.clear()
@@ -387,12 +422,13 @@ priv fn Graph.split_at_unique(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u
             let mid = (lo + hi) / 2
             if g.pairs[g.piles[mid].to_u64()].y < y { lo = mid + 1 } else { hi = mid }
         }
-        g.links.push(if lo > 0 { g.piles[lo - 1] } else { NO_ID })
+        g.links.push(if lo > 0 { g.piles[lo - 1] } else { MANY })
         if lo == g.piles.len() { g.piles.push(i.to_u32()) } else { g.piles[lo] = i.to_u32() }
     }
+    if g.piles.len() < least { return false }
     let at = g.piles[g.piles.len() - 1]
     let (right_x, right_y) = (x1, y1)
-    while at != NO_ID {
+    while at != MANY {
         let p = g.pairs[at.to_u64()]
         g.later(p.x + 1, right_x, p.y + 1, right_y)
         g.later_match(p.x, p.y, 1)

@@ -1,7 +1,5 @@
 namespace bdiff
 
-/// First window the hashed search tries. Its hash table fits in the L2 cache.
-priv const WINDOW: u64 = 1_048_576
 /// Windows grow no further than this, which keeps offsets inside 32 bits.
 priv const WINDOW_MAX: u64 = 4_026_531_840
 
@@ -11,6 +9,8 @@ pub struct Search {
     pub method: Method = .Myers
     /// Lines of the common start and end that a change may slide over.
     pub horizon: u64 = 3
+    /// Bytes of each file in the first window of hashed lines. Its table fits in the L2 cache.
+    pub window: u64 = 1_048_576
 }
 
 /// Finds the lines to delete from `a` and add from `b` to turn one into the other.
@@ -22,7 +22,7 @@ pub fn compare(a: [u8], b: [u8], how: Search) -> Script {
     let t = Texts { a, b, a_end: a.len - tail, b_end: b.len - tail }
     let from = Place { x: head.bytes, y: head.bytes, line_x: head.lines, line_y: head.lines, unchanged: head.lines }
     if how.method is .Myers {
-        search_nearby(t, how.method, mut script, mut from)
+        search_nearby(t, how.method, how.window, mut script, mut from)
     } else {
         search_everything(t, how.method, mut script, mut from)
     }
@@ -43,10 +43,9 @@ pub fn compare(a: [u8], b: [u8], how: Search) -> Script {
 /// Settles the files piece by piece: straight over the bytes while they stay close, and through a
 /// window of hashed lines where they do not. Memory follows the size of the largest rewrite
 /// rather than the size of the files.
-priv fn search_nearby(t: Texts, method: Method, mut script: Script, mut from: Place) {
+priv fn search_nearby(t: Texts, method: Method, first_window: u64, mut script: Script, mut from: Place) {
     let trail = Trail.new()
     let window = Window.new()
-    let size = WINDOW
     loop {
         let left = t.a_end - from.x + t.b_end - from.y
         let budget = std.num.min(8192, 64 + left / 32)
@@ -55,8 +54,11 @@ priv fn search_nearby(t: Texts, method: Method, mut script: Script, mut from: Pl
             .Anchor => continue,
             .TooFar => {},
         }
-        while !search_window(t, mut window, mut script, mut from, size, method, size == WINDOW_MAX) {
+        let size = first_window
+        let more = false
+        while !search_window(t, mut window, mut script, mut from, size, more, method, size == WINDOW_MAX) {
             size = std.num.min(size * 4, WINDOW_MAX)
+            more = true
         }
         if from.x == t.a_end && from.y == t.b_end { return }
     }
@@ -66,6 +68,6 @@ priv fn search_nearby(t: Texts, method: Method, mut script: Script, mut from: Pl
 priv fn search_everything(t: Texts, method: Method, mut script: Script, mut from: Place) {
     let window = Window.new()
     while from.x < t.a_end || from.y < t.b_end {
-        let _ = search_window(t, mut window, mut script, mut from, WINDOW_MAX, method, true)
+        let _ = search_window(t, mut window, mut script, mut from, WINDOW_MAX, false, method, true)
     }
 }

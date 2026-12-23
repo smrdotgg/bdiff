@@ -22,7 +22,12 @@ test "lines get equal ids exactly when their bytes are equal" (seed: u64) {
     for round in 0..40u64 {
         let a = noise(mut r, 1500, round % 2 == 0)
         let b = noise(mut r, 1500, round % 2 == 0)
-        t.load(a, 0, a.len(), b, 0, b.len())
+        // Grow in two steps, the first one ending on any line boundary.
+        t.clear()
+        let a_mid = next_line(a, r.below(a.len() + 1), a.len())
+        let b_mid = next_line(b, r.below(b.len() + 1), b.len())
+        t.grow(a, 0, a_mid, b, 0, b_mid)
+        t.grow(a, 0, a.len(), b, 0, b.len())
         let la = slow_lines(a)
         let lb = slow_lines(b)
         if a.len() > 0 { assert t.old.starts.len() == la.len() + 1 }
@@ -31,7 +36,7 @@ test "lines get equal ids exactly when their bytes are equal" (seed: u64) {
         for i in 0..t.old.kept.len() {
             for j in 0..t.new.kept.len() {
                 let same = la[t.old.kept[i].to_u64()] == lb[t.new.kept[j].to_u64()]
-                if same != (t.old.ids[i] == t.new.ids[j]) { assert false }
+                if same != (t.old.kept_ids[i] == t.new.kept_ids[j]) { assert false }
             }
         }
     }

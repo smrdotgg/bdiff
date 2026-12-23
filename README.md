@@ -35,15 +35,15 @@ This adds a link `~/.local/bin/diff`, which works wherever that directory comes 
 <!-- table: macbook-m4-pro -->
 | | bdiff | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
 |:--|--:|--:|--:|--:|--:|--:|
-| 90 MB, equal | **10.8 ms** | 46.8 ms | 148 ms | 11.9 ms | 1.3 MB | 172.0 MB |
-| 90 MB, 10 lines changed | **10.9 ms** | 200 ms | 802 ms | 16.6 ms | 1.5 MB | 328.4 MB |
-| 90 MB, 1% of lines changed | **20.6 ms** | 259 ms | 794 ms | 24.7 ms | 3.1 MB | 355.2 MB |
-| 12 MB, every other line changed | 21.5 ms | 45.7 ms | 143 ms | **20.1 ms** | 17.4 MB | 51.7 MB |
-| 18 MB, nothing in common | 20.5 ms | 64.3 ms | 226 ms | **16.7 ms** | 11.7 MB | 77.5 MB |
-| 12 MB, blocks in a new order | **14.9 ms** | 857 ms | 400 ms | 744 ms | 7.4 MB | 49.7 MB |
-| 60,000 lines, 40 different ones | **14.8 ms** | 591 ms | 118 ms | 503 ms | 18.0 MB | 7.1 MB |
-| SQLite 3.44 to 3.50, one 9 MB file | **14.6 ms** | 51.5 ms | 90.7 ms | 15.1 ms | 10.3 MB | 44.3 MB |
-| Linux 6.6 to 6.7, whole tree | **3.63 s** | 5.52 s | 15.03 s | 4.61 s | 39.7 MB | 173.1 MB |
+| 90 MB, equal | **3.8 ms** | 47.8 ms | 158 ms | 12.5 ms | 6.6 MB | 172.0 MB |
+| 90 MB, 10 lines changed | **5.6 ms** | 204 ms | 789 ms | 16.8 ms | 9.9 MB | 328.4 MB |
+| 90 MB, 1% of lines changed | **9.8 ms** | 260 ms | 829 ms | 24.6 ms | 19.2 MB | 355.2 MB |
+| 12 MB, every other line changed | **8.7 ms** | 52.1 ms | 152 ms | 19.9 ms | 40.1 MB | 51.7 MB |
+| 18 MB, nothing in common | **9.2 ms** | 78.5 ms | 237 ms | 16.0 ms | 40.1 MB | 77.5 MB |
+| 12 MB, blocks in a new order | **9.5 ms** | 857 ms | 405 ms | 733 ms | 40.7 MB | 49.7 MB |
+| 60,000 lines, 40 different ones | **14.1 ms** | 578 ms | 120 ms | 493 ms | 18.5 MB | 7.1 MB |
+| SQLite 3.44 to 3.50, one 9 MB file | **5.6 ms** | 52.0 ms | 93.2 ms | 14.6 ms | 18.9 MB | 44.3 MB |
+| Linux 6.6 to 6.7, whole tree | **1.38 s** | 4.31 s | 13.15 s | 3.48 s | 53.8 MB | 172.4 MB |
 
 Measured on Apple M4 Pro.
 <!-- end of table -->
@@ -53,28 +53,29 @@ Measured on Apple M4 Pro.
 <!-- table: linux-x86_64 -->
 | | bdiff | GNU diff | git diff | Blood's own bdiff | Memory: bdiff | GNU diff |
 |:--|--:|--:|--:|--:|--:|--:|
-| 90 MB, equal | 17.5 ms | 210 ms | 179 ms | **16.5 ms** | 0.1 MB | 170.8 MB |
-| 90 MB, 10 lines changed | **22.1 ms** | 625 ms | 1.40 s | 41.3 ms | 0.1 MB | 267.7 MB |
-| 90 MB, 1% of lines changed | **40.3 ms** | 755 ms | 1.48 s | 66.5 ms | 1.5 MB | 290.6 MB |
-| 12 MB, every other line changed | **51.9 ms** | 101 ms | 218 ms | **50.9 ms** | 15.4 MB | 40.2 MB |
-| 18 MB, nothing in common | **51.1 ms** | 158 ms | 339 ms | 54.3 ms | 10.5 MB | 65.7 MB |
-| 12 MB, blocks in a new order | **36.1 ms** | 2.02 s | 829 ms | 1.51 s | 5.0 MB | 40.1 MB |
-| 60,000 lines, 40 different ones | **35.3 ms** | 1.21 s | 266 ms | 928 ms | 15.6 MB | 5.1 MB |
-| SQLite 3.44 to 3.50, one 9 MB file | **30.5 ms** | 117 ms | 204 ms | 36.8 ms | 8.1 MB | 36.3 MB |
-| Linux 6.6 to 6.7, whole tree | **671 ms** | 2.82 s | 15.26 s | 1.49 s | 28.0 MB | 58.8 MB |
+| 90 MB, equal | **9.5 ms** | 140 ms | 163 ms | 19.1 ms | 2.7 MB | 170.8 MB |
+| 90 MB, 10 lines changed | **12.0 ms** | 749 ms | 1.44 s | 41.2 ms | 2.9 MB | 267.7 MB |
+| 90 MB, 1% of lines changed | **26.6 ms** | 914 ms | 1.48 s | 65.6 ms | 7.6 MB | 290.6 MB |
+| 12 MB, every other line changed | **26.2 ms** | 112 ms | 221 ms | 44.7 ms | 23.9 MB | 40.2 MB |
+| 18 MB, nothing in common | **29.9 ms** | 152 ms | 346 ms | 46.2 ms | 34.7 MB | 65.7 MB |
+| 12 MB, blocks in a new order | **27.5 ms** | 1.81 s | 703 ms | 1.29 s | 30.4 MB | 40.1 MB |
+| 60,000 lines, 40 different ones | **30.4 ms** | 1.07 s | 219 ms | 802 ms | 16.2 MB | 5.1 MB |
+| SQLite 3.44 to 3.50, one 9 MB file | **15.2 ms** | 115 ms | 153 ms | 33.0 ms | 9.5 MB | 36.3 MB |
+| Linux 6.6 to 6.7, whole tree | **688 ms** | 3.20 s | 14.09 s | 2.03 s | 48.6 MB | 58.8 MB |
 
-Measured on AMD EPYC 7763 64-Core Processor and INTEL(R) XEON(R) PLATINUM 8573C.
+Measured on AMD EPYC 9V74 80-Core Processor.
 <!-- end of table -->
 
 ### Notes
 
 Every program wrote a unified diff to a file, in memory on Linux and on the SSD on the Mac. The
-numbers are the fastest of 41 runs on the Mac and 11 on GitHub's runners, which are shared machines.
-Programs that need long for a case get fewer runs. The best time and any within 3% of it are bold.
+numbers are the fastest of 20 runs on the Mac, 10 for SQLite and Linux, and 15 on GitHub's runners,
+which are shared machines. Programs that need long for a case get fewer runs. The best time and any
+within 3% of it are bold.
 
-"Memory" is what a program allocates. bdiff maps large files instead of copying them. The tree case
-uses all cores, 12 on the Mac and 4 on the runner, and everything else runs on one. The Mac's disk
-ignores case in file names, so its Linux trees lack the few files whose names differ only in case.
+bdiff uses all cores for large files and trees, 12 on the Mac and 4 on the runner. "Memory" is what a
+program allocates. bdiff maps large files instead of copying them. The Mac's disk ignores case in file
+names, so its Linux trees lack the few files whose names differ only in case.
 
 [Blood's own bdiff](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bdiff) is a separate
 program from the Blood repository.
@@ -109,20 +110,25 @@ two are bdiff's own. The exit status is 0 for no differences, 1 for some and 2 f
 
 ## How it works
 
-1. Files of 256 KB and more are mapped. SIMD comparison skips what the two have in common at the
+1. Two files of the same size, 1 MB or more, are first read on several cores to see if they are equal.
+   Files of 256 KB and more are then mapped. SIMD comparison skips what the two have in common at the
    start and the end.
-2. The rest is first searched directly over the bytes with Myers' algorithm, one edit at a time.
-   This needs no table of lines, so two large files with few changes cost little more than reading
-   them once.
-3. Where the files differ too much for that, bdiff hashes a window of lines, starting at 1 MB so that
-   its table fits in the processor's cache. After a long run of equal lines it goes back to step 2.
-4. Within a window, a bidirectional Myers search handles small changes and a bit-parallel table
+2. In large files, bdiff takes lines at regular distances in the old one and looks for them in the new
+   one, on several cores. Where both files then go on the same for 12 KB, that stretch needs no second
+   comparison, and a search can start behind it. So several cores search at once, and their parts
+   join without a seam.
+3. Each search goes directly over the bytes with Myers' algorithm, one edit at a time. This needs no
+   table of lines, so two large files with few changes cost little more than reading them once.
+4. Where the files differ too much for that, bdiff hashes a window of lines, starting at 1 MB so that
+   its table fits in the processor's cache. After a long run of equal lines it goes back to step 3.
+   Several cores share the work on a large window.
+5. Within a window, a bidirectional Myers search handles small changes and a bit-parallel table
    handles dense ones. Rewrites too large for a table are split at lines, or runs of lines, that occur
    once in each file, or else crossed with overlapping tables.
-5. Equal hashes are never trusted. Lines count as unchanged only after their bytes compare equal, so
+6. Equal hashes are never trusted. Lines count as unchanged only after their bytes compare equal, so
    a collision can make a diff longer but not wrong.
-6. Directories are compared on all cores, and the output keeps its order. `BLOOD_THREADS=1` turns
-   that off.
+7. All cores also compare directories and format large diffs. The output keeps its order and never
+   depends on the number of cores. `BLOOD_THREADS=1` keeps bdiff to one.
 
 ## Compared with GNU diff
 

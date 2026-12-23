@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-Large files compare several times faster.
+Most large files compare two to three times as fast as with 0.2.0.
 
 - Large files are compared on all cores, and no longer only directories. The output does not depend on
   how many there are, and `BLOOD_THREADS=1` keeps bdiff to one.

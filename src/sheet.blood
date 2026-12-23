@@ -10,6 +10,11 @@ priv const SHEET_SLACK: u64 = 256
 /// Bytes of a file whose lines are found at a time, and the longest text whose lines are found one by one.
 priv const COPY_BYTES: u64 = 4096
 priv const COPY_SHORT: u64 = 256
+/// Changes whose lines are fetched at the same time, the bytes between two from which on that pays, and the
+/// bytes that the processor fetches at once.
+priv const FETCH_CHANGES: u64 = 16
+priv const FETCH_GAP: u64 = 1024
+priv const FETCH_STEP: u64 = 128
 
 /// What stands before each line of a kind: `len` of two bytes.
 @derive(Copy)
@@ -262,8 +267,9 @@ priv fn Sheet.add_unified(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.St
     let before = slice.at
     let at = before
     let ahead = at.step(j.script)
-    for _ in 0..slice.changes {
+    for i in 0..slice.changes {
         let .Some(c) = ahead else { return }
+        if i % FETCH_CHANGES == 0 { s.fetch(j, before) }
         let behind = at
         ahead = at.step(j.script)
         let (from, between) = (before.end, c.old.unchanged - before.unchanged)
@@ -291,6 +297,40 @@ priv fn Sheet.add_unified(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.St
         let (_, end) = lines_after(j, behind)
         s.add(j.a, behind.end, end, same)?
     }
+}
+
+/// Reads a byte here and there of the lines around the next changes. Far apart, they are not in the cache, and
+/// the processor waits once for all of them and not again for each.
+@inline(never)
+priv fn Sheet.fetch(mut s: Sheet, j: Job, at: Walk) {
+    let (old, new) = (j.script.old.view_of(), j.script.new.view_of())
+    // Where the changes are close, the lines come in order.
+    let near = FETCH_CHANGES * FETCH_GAP
+    let far_old = at.i + FETCH_CHANGES < old.len && old[at.i + FETCH_CHANGES].at > at.end + near
+    let far_new = at.j + FETCH_CHANGES < new.len && at.j > 0 && new[at.j + FETCH_CHANGES].at > new[at.j - 1].at + near
+    if !far_old && !far_new { return }
+    let far = at
+    let places: [u64; 32] = [0; 32]
+    let n: u64 = 0
+    while n < FETCH_CHANGES {
+        let .Some(c) = far.step(j.script) else { break }
+        places[2 * n] = c.old.at
+        places[2 * n + 1] = c.new.at
+        n += 1
+    }
+    let seen: u8 = 0
+    for i in 0..n {
+        let (x, y) = (places[2 * i], places[2 * i + 1])
+        for k in 0..5 {
+            let place = x + k * FETCH_STEP
+            if place >= 2 * FETCH_STEP && place - 2 * FETCH_STEP < j.a.len { seen ^= j.a[place - 2 * FETCH_STEP] }
+        }
+        if y < j.b.len { seen ^= j.b[y] }
+    }
+    // The room behind the text is free, and the bytes must seem to be of use.
+    let end = s.room.len()
+    let room = s.room.slice_mut(end - 1, end)
+    room[0] = seen
 }
 
 /// Whether every line of the output is one of the files behind a mark.

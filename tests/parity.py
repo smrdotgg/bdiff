@@ -48,6 +48,16 @@ def fixed_cases(root, odd_names):
     put("d1/none", b""); put("d2/none", b"full\n"); put("d1/void", b""); put("d2/void/f", b"1\n")
     (root / "d1/link").symlink_to("a"); (root / "d2/link").symlink_to("s/x")
     (root / "d1/dangling").symlink_to("nowhere"); (root / "d2/dangling").symlink_to("nowhere")
+    # Trees with links back up, special files, files nobody may read and names outside UTF-8.
+    for d, text in (("t1", b"1\n"), ("t2", b"2\n")):
+        put(f"{d}/f", text); put(f"{d}/sub/g", text); put(f"{d}/locked", text); put(f"{d}/shut/h", text)
+        os.symlink(".", root / d / "loop"); os.symlink("../..", root / d / "sub/up"); os.symlink("sub", root / d / "again")
+        os.mkfifo(root / d / "pipe")
+        if odd_names: put(f"{d}/{os.fsdecode(b'raw' + bytes([255]))}/i", text)
+        (root / d / "locked").chmod(0); (root / d / "shut").chmod(0)
+    os.mkfifo(root / "t1/pipe1"); os.mkfifo(root / "t1/half"); put("t2/half", b"")
+    os.symlink("../t2/sub", root / "t1/other"); os.mkdir(root / "t2/other")
+    os.symlink("t1", root / "linked")
     files = ["a", "b", "same", "empty", "bin1", "bin2", "late1", "late2", "long1", "long2", *odd]
     for x in files:
         for y in files:
@@ -61,7 +71,8 @@ def fixed_cases(root, odd_names):
             yield [*flags, *pair], None
     for flags in ([], ["-r"], ["-ru"], ["-ruN"], ["-rq"], ["-rqs"], ["-rN"], ["-N"], ["-u"],
                   ["-r", "-u", "--color=always"], ["-r", "--label", "a b"], ["-r", "-U", "1"]):
-        for pair in (["d1", "d2"], ["d2", "d1"], ["d1", "d1"], ["d1/", "d2/"], ["d1", "a"], ["a", "d2"]):
+        for pair in (["d1", "d2"], ["d2", "d1"], ["d1", "d1"], ["d1/", "d2/"], ["d1", "a"], ["a", "d2"],
+                     ["t1", "t2"], ["t2", "t1"], ["t1", "linked"], ["t1/locked", "t2/locked"], ["t1/shut", "t2/shut"]):
             yield [*flags, *pair], None
     for args in (["a", "nope"], ["nope", "a"], ["a"], [], ["a", "b", "same"], ["-U", "x", "a", "b"],
                  ["--bogus", "a", "b"], ["-N", "a", "nope"], ["-Nu", "nope", "a"], ["-N", "nope", "nada"],
@@ -72,6 +83,8 @@ def fixed_cases(root, odd_names):
     yield ["--label=a", "--label=in", "-u", "a", "-"], b"a\nb\n"
     yield ["-q", "a", "-"], b"zzz"
     yield ["-s", "-", "-"], b"zzz"
+    yield ["-", "d1"], b"zzz"
+    yield ["d1", "-"], b"zzz"
 
 
 def first_difference(want, got):

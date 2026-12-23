@@ -1,0 +1,263 @@
+namespace bdiff
+
+/// Pairs visited at the same time. Their output waits in memory until it is their turn.
+priv const BATCH_PAIRS: u64 = 512
+/// Nodes looked through to find that many pairs.
+priv const BATCH_NODES: u64 = 2048
+priv const LISTING_BYTES: u64 = 32_768
+
+/// A part of the walk that is not written yet.
+priv enum Node {
+    /// Two entries of one name, `depth` directories below the operands.
+    Pair { a: Side, b: Side, depth: u64 }
+    /// Two files whose changes are too long to hold back.
+    Long { a: Side, b: Side }
+    /// Text to write, and the exit status that goes with it.
+    Ready { out: Out, status: u8 }
+}
+
+/// What a visit made of a node.
+priv enum Visit {
+    /// What two directories hold, last entry first.
+    Inside { nodes: Vec<Node> }
+    Ready { out: Out, status: u8 }
+    TooLong
+    /// There was nothing to do before its turn.
+    Waiting
+}
+
+/// Compares two directories in the order of their names. Trouble with one entry is reported and
+/// does not stop the rest. Pairs are read and compared in parallel, a batch at a time.
+pub fn diff_dirs(o: Options, a: Side, b: Side, mut out: Out) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let status = SAME
+    // The next node to write comes last.
+    let nodes: Vec<Node> = [Node.Pair { a: a.clone(), b: b.clone(), depth: 0 }]
+    while nodes.len() > 0 {
+        let batch: Vec<Node> = []
+        let pairs: u64 = 0
+        while pairs < BATCH_PAIRS && batch.len() < BATCH_NODES {
+            let .Ok(n) = try nodes.pop() else { break }
+            if batch.len() > 0 || n is .Pair { .. } {
+                if n is .Pair { .. } { pairs += 1 }
+                batch.push(move n)
+                continue
+            }
+            let found = match n {
+                .Ready { out: held, status } => {
+                    out.take(held)?
+                    status
+                },
+                .Long { a, b } => diff_reported(o, a, b, mut out)? ?? TROUBLE,
+                .Pair { .. } => SAME,
+            }
+            status = std.num.max(status, found)
+        }
+        let visits = std.tasks.par_map_dynamic(batch, 4, { n => visit(o, n, out.color) })
+        loop {
+            let .Ok(v) = try visits.pop() else { break }
+            let .Ok(n) = try batch.pop() else { break }
+            match move v {
+                .Inside { nodes: inside } => nodes.append_move(move inside),
+                .Ready { out, status } => nodes.push(Node.Ready { out: move out, status }),
+                .TooLong => if move n is .Pair { a, b, .. } { nodes.push(Node.Long { a: move a, b: move b }) },
+                .Waiting => nodes.push(move n),
+            }
+        }
+    }
+    status
+}
+
+/// `diff_files` for entries of a directory: trouble with a file is reported here.
+priv fn diff_reported(o: Options, a: Side, b: Side, mut out: Out) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    try { diff_files(o, a, b, true, mut out)? } catch {
+        e => {
+            if e.path == "<stdout>" { fail e }
+            out.complain_io(e)
+            .Some(TROUBLE)
+        },
+    }
+}
+
+priv fn visit(o: Options, n: Node, color: bool) -> Visit needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let .Pair { a, b, depth } = n else { return Visit.Waiting }
+    let out = Out.holding(color)
+    if a.is_dir() { return list_pair(o, a, b, depth, move out) }
+    let compared = try diff_reported(o, a, b, mut out)
+    match compared {
+        .Ok(.Some(status)) => Visit.Ready { out: move out, status },
+        .Ok(.None) => Visit.TooLong,
+        .Err(e) => {
+            out.complain_io(e)
+            Visit.Ready { out: move out, status: TROUBLE }
+        },
+    }
+}
+
+/// An entry of a directory and what the system says it is, or zero.
+priv struct Entry { name: Vec<u8>, kind: u8 }
+
+/// The kinds the system tells apart in a listing.
+priv const LISTED_DIR: u8 = 4
+priv const LISTED_FILE: u8 = 8
+
+/// The entries of a directory in byte order, or none for one that `-N` lets be absent.
+priv fn entries_in(s: Side) -> Vec<Entry> needs { std.os.Libc } fails { std.sys.IoError } {
+    let found: Vec<Entry> = []
+    if s.missing { return found }
+    try {
+        let dir = std.os.DirFd.open_dir_bytes(s.path.view_of())?
+        defer std.os.DirFd.close_quiet(move dir)
+        let cursor = std.os.DirCursor.new()
+        let buf = std.bytes.Bytes.new()
+        while cursor.next(dir, mut buf, LISTING_BYTES)? is .Some(e) {
+            let name = std.slice.to_vec(buf.view_of()[e.name_off..e.name_off + e.name_len])
+            found.push(Entry { name: move name, kind: e.dtype })
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, s.path.display_safe()),
+    }
+    found.sort_by({ (x: Entry, y: Entry) -> Ordering => x.name.cmp(y.name) })
+    found
+}
+
+/// Whether a directory is one of the `depth` directories it was reached through.
+priv fn loops(s: Side, depth: u64) -> bool needs { std.sys.Fs } {
+    if s.missing { return true }
+    if !s.linked { return false }
+    let here = try find_side(s.path, false)
+    let .Ok(found) = here else { return false }
+    let .Some(i) = found.info else { return false }
+    let path = s.path.clone()
+    for _ in 0..depth {
+        let .Some(above) = path.parent() else { return false }
+        path = std.path.OsPath.from_bytes(above)
+        let above_info = try std.sys.Fs.stat_follow_os(path)
+        if above_info is .Ok(j) && j.file_id() is .Some(p) && i.file_id() is .Some(q) && p == q { return true }
+    }
+    false
+}
+
+/// Pairs up the entries of two directories.
+priv fn list_pair(o: Options, a: Side, b: Side, depth: u64, move out: Out) -> Visit needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if same_file(a, b) { return Visit.Ready { out: move out, status: SAME } }
+    if depth > 0 && loops(a, depth) && loops(b, depth) {
+        out.complain("${(if a.missing { b } else { a }).path.to_str_lossy()}: recursive directory loop")
+        return Visit.Ready { out: move out, status: TROUBLE }
+    }
+    let x = try entries_in(a)
+    let y = try entries_in(b)
+    if x is .Err(e) { out.complain_io(e) }
+    if y is .Err(e) { out.complain_io(e) }
+    let .Ok(old) = move x else { return Visit.Ready { out: move out, status: TROUBLE } }
+    let .Ok(new) = move y else { return Visit.Ready { out: move out, status: TROUBLE } }
+    let nodes: Vec<Node> = []
+    // `out` gathers text until the next pair.
+    let status = SAME
+    let (i, j): (u64, u64) = (0, 0)
+    while i < old.len() || j < new.len() {
+        let order: Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { old[i].name.cmp(new[j].name) }
+        let in_old = !(order is .Greater)
+        let in_new = !(order is .Less)
+        if !(in_old && in_new) && !o.new_file {
+            push_only(mut out, if in_old { a } else { b }, if in_old { old[i].name } else { new[j].name })
+            status = std.num.max(status, DIFFERENT)
+        } else {
+            let name = if in_old { old[i].name } else { new[j].name }
+            let p = listed(a, name, if in_old { .Some(old[i].kind) } else { .None })
+            let q = listed(b, name, if in_new { .Some(new[j].kind) } else { .None })
+            match pair_up(o, a, b, name, move p, move q, depth + 1, mut out) {
+                .Ok(n) => {
+                    if out.buf.len() + out.errors.len() > 0 || status != SAME {
+                        nodes.push(Node.Ready { out: std.mem.replace(mut out, Out.holding(out.color)), status })
+                        status = SAME
+                    }
+                    nodes.push(move n)
+                },
+                .Err(found) => status = std.num.max(status, found),
+            }
+        }
+        if in_old { i += 1 }
+        if in_new { j += 1 }
+    }
+    if out.buf.len() + out.errors.len() > 0 || status != SAME { nodes.push(Node.Ready { out: move out, status }) }
+    nodes.reverse()
+    Visit.Inside { nodes: move nodes }
+}
+
+priv fn push_only(mut out: Out, dir: Side, name: [u8]) {
+    out.buf.push_str("Only in ")
+    out.buf.push_bytes(dir.path.view_of())
+    out.buf.push_str(": ")
+    out.buf.push_bytes(name)
+    out.buf.push_byte('\n')
+}
+
+/// An entry as far as its directory describes it. A link stays one until it is looked up, as does
+/// anything unusual. Without a `kind` the entry is missing.
+priv fn listed(dir: Side, name: [u8], kind: Option<u8>) -> Side {
+    let path = dir.path.join(name)
+    let linked = dir.linked
+    match kind {
+        .Some(LISTED_FILE) => Side { path: move path, linked },
+        .Some(LISTED_DIR) => Side { path: move path, kind: .Dir, linked },
+        .Some(_) => Side { path: move path, kind: .Symlink, linked: true },
+        .None => Side { path: move path, missing: true },
+    }
+}
+
+/// Follows a link and gets the details of an entry, reporting one that cannot be read.
+priv fn look_up(mut s: Side, mut out: Out) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if s.missing { return true }
+    let found = try find_side(s.path, false)
+    match move found {
+        .Ok(f) => {
+            let linked = s.linked
+            s = move f
+            s.linked = linked
+            true
+        },
+        .Err(e) => {
+            out.complain_io(e)
+            false
+        },
+    }
+}
+
+/// The node for the entries `a` and `b`, both called `name`. If there is nothing to compare, this
+/// writes what there is to say and gives the exit status.
+priv fn pair_up(o: Options, dir_a: Side, dir_b: Side, name: [u8], move a: Side, move b: Side, depth: u64, mut out: Out) -> std.Result<Node, u8>
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let details = false
+    if a.kind is .Symlink || b.kind is .Symlink {
+        let (seen_a, seen_b) = (look_up(mut a, mut out), look_up(mut b, mut out))
+        if !seen_a || !seen_b { return .Err(TROUBLE) }
+        details = true
+    }
+    if a.missing { a.kind = b.kind }
+    if b.missing { b.kind = a.kind }
+    if a.is_dir() && b.is_dir() {
+        if o.recursive { return .Ok(Node.Pair { a: move a, b: move b, depth }) }
+        push_verdict(mut out, o, "Common subdirectories: ", a, b, "\n")
+        return .Err(SAME)
+    }
+    if a.kind is .File && b.kind is .File { return .Ok(Node.Pair { a: move a, b: move b, depth }) }
+    if a.missing || b.missing {
+        push_only(mut out, if b.missing { dir_a } else { dir_b }, name)
+        return .Err(DIFFERENT)
+    }
+    if !details {
+        let (seen_a, seen_b) = (look_up(mut a, mut out), look_up(mut b, mut out))
+        if !seen_a || !seen_b { return .Err(TROUBLE) }
+    }
+    out.buf.push_str("File ")
+    push_shown(mut out.buf, o, a, 0)
+    out.buf.push_str(" is a ${describe(a)} while file ")
+    push_shown(mut out.buf, o, b, 1)
+    out.buf.push_str(" is a ${describe(b)}\n")
+    .Err(DIFFERENT)
+}

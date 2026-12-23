@@ -92,8 +92,8 @@ def markdown(info, results):
 
     def timed(r, row):
         text = time_text(r["wall"])
-        if r is row["bdiff"]: return f"**{text}**"
-        return f"{text} ({r['wall'] / row['bdiff']['wall']:.1f}×)"
+        if r is min(row.values(), key=lambda x: x["wall"]): text = f"**{text}**"
+        return text if r is row["bdiff"] else f"{text} ({r['wall'] / row['bdiff']['wall']:.1f}×)"
 
     table("Time", timed)
     if sys.platform == "linux": table("Memory", lambda r, _: f"{r['own'] / MEGABYTE:,.1f} MB")
@@ -105,7 +105,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("cases", nargs="*", default=[])
     p.add_argument("--runs", type=int, default=7)
-    p.add_argument("--tool", action="append", default=[], help="another binary that takes -u or -ru")
+    p.add_argument("--tool", action="append", default=[], help="another binary that takes -u and -ruN")
     p.add_argument("--algorithms", action="store_true", help="also run minimal, patience and histogram")
     p.add_argument("--no-rivals", action="store_true")
     p.add_argument("--report", type=Path, help="write report.md and results.json here")
@@ -116,14 +116,14 @@ def main():
     programs = {"bdiff": mine}
     if not o.no_rivals: programs |= {"GNU diff": shutil.which("diff"), "git diff": shutil.which("git")}
     programs |= {n: os.path.abspath(path) for n, path in (spec.split("=", 1) for spec in o.tool)}
-    git = ["diff", "--no-index", "--no-color", "--no-ext-diff"]
+    git = ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-renames"]
     in_memory = "/dev/shm" if os.path.isdir("/dev/shm") else None  # some programs stop early on /dev/null
     results = {}
     with tempfile.TemporaryDirectory(dir=in_memory) as tmp:
         out = tmp + "/out"
         for case in cases:
             old, new = (str(C / x) for x in CASES[case][:2])
-            flags = ["-ru"] if os.path.isdir(old) else ["-u"]
+            flags = ["-ruN"] if os.path.isdir(old) else ["-u"]
             tools = {n: [path, *(git if n == "git diff" else flags)] for n, path in programs.items()}
             if o.algorithms:
                 for a in ("minimal", "patience", "histogram"):

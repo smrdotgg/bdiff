@@ -1,0 +1,125 @@
+namespace bdiff
+
+pub const SAME: u8 = 0
+pub const DIFFERENT: u8 = 1
+pub const TROUBLE: u8 = 2
+
+/// Changed bytes a comparison may hold back while others go first.
+priv const HOLD_LIMIT: u64 = 262_144
+
+/// Appends the label given for file `index`, or else its path.
+pub fn push_shown(mut buf: std.bytes.Bytes, o: Options, s: Side, index: u64) {
+    if o.labels.get_view(index) is .Some(label) { buf.push_bytes(label.view_of()) } else { buf.push_bytes(s.path.view_of()) }
+}
+
+/// Appends the same name quoted.
+priv fn push_quoted(mut buf: std.bytes.Bytes, o: Options, s: Side, index: u64) {
+    if o.labels.get_view(index) is .Some(label) { push_name(mut buf, label.view_of()) } else { push_name(mut buf, s.path.view_of()) }
+}
+
+/// Writes `Files a and b differ` and its relatives.
+pub fn push_verdict(mut out: Out, o: Options, before: str, a: Side, b: Side, after: str) {
+    out.buf.push_str(before)
+    push_shown(mut out.buf, o, a, 0)
+    out.buf.push_str(" and ")
+    push_shown(mut out.buf, o, b, 1)
+    out.buf.push_str(after)
+}
+
+/// The title of one file in the unified format: its label, or its name and time.
+priv fn push_title(o: Options, s: Side, info: Option<std.sys.Stat>, index: u64, mark: str, mut out: Out) needs { std.sys.Clock } {
+    if out.color { out.buf.push_str(BOLD) }
+    out.buf.push_str(mark)
+    if o.labels.get_view(index) is .Some(label) {
+        out.buf.push_bytes(label.view_of())
+    } else {
+        push_name(mut out.buf, s.path.view_of())
+        out.buf.push_byte('\t')
+        let epoch = std.time.Timestamp { ns: 0 }
+        push_time(mut out.buf, if info is .Some(i) { i.modified } else if s.missing { epoch } else { std.sys.Clock.wall() })
+    }
+    if out.color { out.buf.push_str(PLAIN) }
+    out.buf.push_byte('\n')
+}
+
+/// Reads both sides, reporting each one that cannot be read.
+priv fn read_pair(a: Side, b: Side, mut a_info: Option<std.sys.Stat>, mut b_info: Option<std.sys.Stat>, mut out: Out) -> Option<(std.ReadMap, std.ReadMap)>
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let x = try read_side(a, mut a_info)
+    let y = try read_side(b, mut b_info)
+    if x is .Err(e) { out.complain_io(e) }
+    if y is .Err(e) { out.complain_io(e) }
+    match move x {
+        .Ok(p) => match move y {
+            .Ok(q) => .Some((move p, move q)),
+            .Err(_) => {
+                close_map(move p)
+                .None
+            },
+        },
+        .Err(_) => {
+            if move y is .Ok(q) { close_map(move q) }
+            .None
+        },
+    }
+}
+
+/// Compares two files and gives the exit status. `nested` puts the command line above the changes,
+/// as a recursive run does. Without a status, the changes are too long to hold back, and nothing was
+/// written.
+pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    let same = same_file(a, b)
+    let sizes_differ = a.info is .Some(x) && b.info is .Some(y) && x.kind is std.sys.FileKind.File
+        && y.kind is std.sys.FileKind.File && x.len != y.len && x.len > 0 && y.len > 0
+    if !same && o.brief && sizes_differ {
+        push_verdict(mut out, o, "Files ", a, b, " differ\n")
+        return .Some(DIFFERENT)
+    }
+    if !same {
+        let a_info = a.info
+        let b_info = b.info
+        let .Some(maps) = read_pair(a, b, mut a_info, mut b_info, mut out) else { return .Some(TROUBLE) }
+        let (old, new) = move maps
+        defer close_map(move old)
+        defer close_map(move new)
+        let x = old.view_of()
+        let y = new.view_of()
+        if o.brief {
+            same = std.bytes.eq(x, y)
+            if !same { push_verdict(mut out, o, "Files ", a, b, " differ\n") }
+        } else if !o.text && (is_binary(x) || is_binary(y)) {
+            same = std.bytes.eq(x, y)
+            if !same { push_verdict(mut out, o, "Binary files ", a, b, " differ\n") }
+        } else {
+            let context = if o.format is .Unified { o.context } else { 0 }
+            let s = compare(x, y, Search { method: o.method, horizon: std.num.max(o.horizon, context) })
+            same = s.is_empty()
+            if out.held && changed_bytes(s.old) + changed_bytes(s.new) > HOLD_LIMIT { return .None }
+            if !same {
+                if nested {
+                    out.buf.push_str("diff")
+                    out.buf.push_bytes(o.switches.view_of())
+                    out.buf.push_byte(' ')
+                    push_quoted(mut out.buf, o, a, 0)
+                    out.buf.push_byte(' ')
+                    push_quoted(mut out.buf, o, b, 1)
+                    out.buf.push_byte('\n')
+                }
+                if o.format is .Unified {
+                    push_title(o, a, a_info, 0, "--- ", mut out)
+                    push_title(o, b, b_info, 1, "+++ ", mut out)
+                    write_unified(x, y, s, o.context, mut out)?
+                } else {
+                    write_normal(x, y, s, mut out)?
+                }
+            }
+        }
+    }
+    if out.buf.len() >= OUT_LIMIT { out.flush()? }
+    if !same { return .Some(DIFFERENT) }
+    if o.report_same { push_verdict(mut out, o, "Files ", a, b, " are identical\n") }
+    .Some(SAME)
+}

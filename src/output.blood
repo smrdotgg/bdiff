@@ -3,19 +3,44 @@ namespace bdiff
 /// Bytes held back before a write.
 priv const OUT_LIMIT: u64 = 131_072
 
-/// Buffered standard output.
+/// Buffered standard output. While `held`, nothing is written: the text and the complaints wait here
+/// until their turn comes.
 pub struct Out {
     pub buf: std.bytes.Bytes
+    pub errors: std.bytes.Bytes
     pub color: bool
+    pub held: bool
 }
 
-pub fn Out.new(color: bool) -> Out { Out { buf: std.bytes.Bytes.with_capacity(OUT_LIMIT + 4096), color } }
+pub fn Out.new(color: bool) -> Out {
+    Out { buf: std.bytes.Bytes.with_capacity(OUT_LIMIT + 4096), errors: std.bytes.Bytes.new(), color, held: false }
+}
+
+pub fn Out.holding(color: bool) -> Out {
+    Out { buf: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), color, held: true }
+}
 
 pub fn Out.flush(mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if out.buf.len() > 0 {
+    if out.buf.len() > 0 && !out.held {
         std.sys.Stdio.write_out(out.buf.view_of())?
         out.buf.clear()
     }
+}
+
+/// Reports trouble on standard error.
+pub fn Out.complain(mut out: Out, message: str) needs { std.sys.Stdio } {
+    if out.held { out.errors.push_str("bdiff: $message\n") } else { std.sys.Stdio.eprintln("bdiff: $message") }
+}
+
+pub fn Out.complain_io(mut out: Out, e: std.sys.IoError) needs { std.sys.Stdio } {
+    out.complain("${e.path}: ${e.kind.message()}")
+}
+
+/// Writes what `from` held.
+pub fn Out.take(mut out: Out, from: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if from.errors.len() > 0 { let _ = try std.sys.Stdio.write_err_bytes(from.errors.view_of()) }
+    out.buf.push_bytes(from.buf.view_of())
+    if out.buf.len() >= OUT_LIMIT { out.flush()? }
 }
 
 priv const RED: str = "\u{1b}[31m"
@@ -93,7 +118,7 @@ priv fn push_lines(mut out: Out, d: [u8], from: u64, bytes: u64, mark: str, colo
         }
         if !ended { out.buf.push_str("\n\\ No newline at end of file\n") }
         at = next
-        if out.buf.len() >= OUT_LIMIT { out.flush()? }
+        if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
     }
 }
 

@@ -226,7 +226,7 @@ priv fn keep_lines(s: Stretch, first: u32, places: [u32], joined: Vec<Joined>, b
 /// Puts the lines of all stretches together.
 priv fn gather(mut l: Lines, read: [Stretch], kept: [KeptLines], size: u64) {
     l.starts.clear()
-    l.ids.clear()
+    l.hashes.clear()
     l.kept.clear()
     l.kept_ids.clear()
     let (lines, shared): (u64, u64) = (1, 0)

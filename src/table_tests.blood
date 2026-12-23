@@ -26,8 +26,8 @@ test "lines get equal ids exactly when their bytes are equal" (seed: u64) {
         t.clear()
         let a_mid = next_line(a, r.below(a.len() + 1), a.len())
         let b_mid = next_line(b, r.below(b.len() + 1), b.len())
-        t.grow(a, 0, a_mid, b, 0, b_mid, false)
-        t.grow(a, 0, a.len(), b, 0, b.len(), round % 3 > 0)
+        t.grow(a, 0, a_mid, b, 0, b_mid)
+        t.grow(a, 0, a.len(), b, 0, b.len())
         // Reading everything at once gives the same lines, and ids that differ only in their order.
         let whole = Table.new()
         provide { std.tasks.Tasks = std.tasks.PoolTasks } { whole.fill(a, 0, a.len(), b, 0, b.len(), 1 + r.below(900)) }

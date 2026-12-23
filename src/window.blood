@@ -41,11 +41,11 @@ priv const RECORD_SPANS: u64 = 4096
 pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Place, a_to: u64, b_to: u64, more: bool, method: Method, force: bool) -> bool needs { std.tasks.Tasks } {
     let whole = a_to == t.a_end && b_to == t.b_end
     // Windows only grow, so one that the table keeps for more never follows a large one.
-    if a_to - from.x + b_to - from.y >= (if w.alone { BULK_FROM } else { 8 * BULK_FROM }) {
+    if std.tasks.Tasks.width() > 1 && a_to - from.x + b_to - from.y >= (if w.alone { BULK_FROM } else { 8 * BULK_FROM }) {
         w.table.fill(t.a, from.x, a_to, t.b, from.y, b_to, STRETCH)
     } else {
         if !more { w.table.clear() }
-        w.table.grow(t.a, from.x, a_to, t.b, from.y, b_to, whole)
+        w.table.grow(t.a, from.x, a_to, t.b, from.y, b_to)
     }
     w.graph.solve(w.table.old.kept_ids, w.table.new.kept_ids, w.table.ids(), method)
     let equal = w.join_lines(t, from)

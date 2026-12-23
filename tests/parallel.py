@@ -50,8 +50,9 @@ def check(bdiff, seed, tmp):
     r = random.Random(seed)
     old, new, patched = (tmp / f"{seed}.{n}" for n in ("old", "new", "patched"))
     lines = make_lines(r, r.randrange(1_000_000, 9_000_000))
-    old.write_bytes(b"".join(lines))
     new.write_bytes(b"".join(edit(r, lines)))
+    if r.randrange(4) == 0: lines[-1] = lines[-1].rstrip(b"\n") or b"end"
+    old.write_bytes(b"".join(lines))
     options = ["-a", "--label=x", "--label=y", *r.choice([["-u"], ["-u"], ["-U0"], ["-u", "--patience"], ["-u", "--histogram"], []])]
     try:
         outputs = []

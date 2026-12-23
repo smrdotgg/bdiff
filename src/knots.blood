@@ -138,14 +138,25 @@ priv fn find_knot(a: [u8], b: [u8], from: u64, to: u64, ahead: i64, widely: bool
     .None
 }
 
+/// `match_lines` for a part of each text. If they do not both end where their texts `end`, a last line without
+/// a newline may go on in one of them, so it does not count.
+priv fn match_parts(a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64, end: bool) -> Common
+    requires x <= x_end && x_end <= a.len && y <= y_end && y_end <= b.len
+{
+    let m = match_lines(a, x, x_end, b, y, y_end)
+    if end || m.bytes == 0 || a[x + m.bytes - 1] == '\n' { return m }
+    Common { bytes: prev_line(a, x + m.bytes, x) - x, lines: m.lines - 1 }
+}
+
 /// Room to read a piece of both files.
 priv struct Bench { files: Option<Files>, a: std.bytes.Bytes, b: std.bytes.Bytes }
 
 /// `match_lines` for long matches. It reads what is not near the start from the files, because the first look
 /// at a page of a mapped file takes longer than copying it, above all when several tasks do so.
 priv fn Bench.match_far(mut r: Bench, a: [u8], x: u64, x_end: u64, b: [u8], y: u64, y_end: u64) -> Common needs { std.os.Libc } {
-    let near = std.num.min(x + TRIAL, x_end)
-    let done = match_lines(a, x, near, b, y, std.num.min(y + TRIAL - 1, y_end))
+    let end = x_end == a.len && y_end == b.len
+    let (near_a, near_b) = (std.num.min(x + TRIAL, x_end), std.num.min(y + TRIAL, y_end))
+    let done = match_parts(a, x, near_a, b, y, near_b, end && near_a == x_end && near_b == y_end)
     if r.files is .Some(f) && done.bytes * 2 > TRIAL {
         if r.a.len() == 0 {
             r.a = std.bytes.Bytes.zeroed(READ_SIZE)
@@ -157,20 +168,18 @@ priv fn Bench.match_far(mut r: Bench, a: [u8], x: u64, x_end: u64, b: [u8], y: u
             let i_len = std.num.min(size, x_end - i)
             let j_len = std.num.min(size, y_end - j)
             if !read_at(f.a, mut r.a.slice_mut(0, i_len), i) || !read_at(f.b, mut r.b.slice_mut(0, j_len), j) { break }
-            let last = i + i_len == x_end || j + j_len == y_end
-            // A line that only the size cuts off does not count, thanks to one byte less on one side.
-            if !last { j_len -= 1 }
+            let (last_a, last_b) = (i + i_len == x_end, j + j_len == y_end)
             let p = r.a.view_of()[0..i_len]
             let q = r.b.view_of()[0..j_len]
-            let m = match_lines(p, 0, i_len, q, 0, j_len)
+            let m = match_parts(p, 0, i_len, q, 0, j_len, end && last_a && last_b)
             done = Common { bytes: done.bytes + m.bytes, lines: done.lines + m.lines }
-            if last || !std.bytes.eq(p[m.bytes..j_len], q[m.bytes..j_len]) { return done }
+            if last_a || last_b || !std.bytes.eq(p[m.bytes..], q[m.bytes..]) { return done }
             // The rest of a very long line.
             if m.bytes == 0 { break }
             size = READ_SIZE
         }
     }
-    let m = match_lines(a, x + done.bytes, x_end, b, y + done.bytes, y_end)
+    let m = match_parts(a, x + done.bytes, x_end, b, y + done.bytes, y_end, end)
     Common { bytes: done.bytes + m.bytes, lines: done.lines + m.lines }
 }
 
@@ -318,7 +327,7 @@ pub fn find_knots(a: [u8], b: [u8], every: u64, files: Option<Files>) -> Knots n
             }
             if joins { break }
             let (x_end, y_end) = if i < knots.len() { (knots[i].x, std.num.min(y + (knots[i].x - x), b.len)) } else { (a.len, b.len) }
-            let more = match_lines(a, x, x_end, b, y, y_end)
+            let more = match_parts(a, x, x_end, b, y, y_end, x_end == a.len && y_end == b.len)
             k.shared = Common { bytes: k.shared.bytes + more.bytes, lines: k.shared.lines + more.lines }
             if i == knots.len() || x + more.bytes < x_end { break }
         }

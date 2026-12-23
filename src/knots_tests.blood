@@ -85,6 +85,33 @@ test "what knots share is shared" (seed: u64) {
     }
 }
 
+test "the start of a longer line is not a line" (seed: u64) {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
+        let r = std.rand.seeded(seed)
+        for round in 0..24u64 {
+            let whole = random_text(mut r, 5000 + r.below(2000), 100000)
+            let other = edit_text(mut r, whole, 100 + r.below(2000))
+            // One text ends where a line goes on in the other, before its newline or in the middle.
+            let cut = 1 + r.below(3)
+            for (one, two) in [(whole.clone(), other.clone()), (other.clone(), whole.clone())] {
+                let (text, more) = (one.clone(), two.clone())
+                text.append_copy(std.bytes.of_str("the last line\n"))
+                more.append_copy(std.bytes.of_str("the last line\n"))
+                text.truncate(text.len() - cut)
+                if round % 3 == 0 { more.append_copy(std.bytes.of_str("one more\n")) }
+                for (a, b) in [(text.clone(), more.clone()), (more.clone(), text.clone())] {
+                    let knots = find_knots(a, b, 2000, .None)
+                    for k in knots.list { assert k.shared == match_lines(a, k.x, a.len(), b, k.y, b.len()) }
+                    let s = compare(a, b, Search { every: 1500 })
+                    assert rebuild(a, b, s).view_of().eq(b)
+                    let (x, y) = (s.old[s.old.len() - 1], s.new[s.new.len() - 1])
+                    assert x.at + x.bytes == a.len() && y.at + y.bytes == b.len()
+                }
+            }
+        }
+    }
+}
+
 test "sliding in blocks gives the same" (seed: u64) {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
         let r = std.rand.seeded(seed)

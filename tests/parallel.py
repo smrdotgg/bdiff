@@ -52,7 +52,7 @@ def check(bdiff, seed, tmp):
     lines = make_lines(r, r.randrange(1_000_000, 9_000_000))
     old.write_bytes(b"".join(lines))
     new.write_bytes(b"".join(edit(r, lines)))
-    options = ["-a", "--label=x", "--label=y", *r.choice([["-u"], ["-u"], ["-U0"], ["-u", "--patience"], ["-u", "-d"], []])]
+    options = ["-a", "--label=x", "--label=y", *r.choice([["-u"], ["-u"], ["-U0"], ["-u", "--patience"], ["-u", "--histogram"], []])]
     try:
         outputs = []
         for tasks in 1, 3, 8:

@@ -45,6 +45,8 @@ pub linear struct Turns {
     pub desk: std.sync.Mutex<Desk>
     priv claimed: std.sync.Atomic<u64>
     priv waiting: std.sync.Atomic<u64>
+    /// Room of shares that are written.
+    priv spare: std.sync.Mutex<Vec<std.bytes.Bytes>>
     count: u64
 }
 
@@ -58,6 +60,7 @@ pub fn Turns.open(count: u64, mut out: Out) -> Turns {
         desk: std.sync.Mutex.new(Desk { out: std.mem.replace(mut out, move empty), status: SAME, trouble: .None }),
         claimed: std.sync.Atomic.new(0u64),
         waiting: std.sync.Atomic.new(0u64),
+        spare: std.sync.Mutex.new([]),
         count,
     }
 }
@@ -66,6 +69,11 @@ pub fn Turns.open(count: u64, mut out: Out) -> Turns {
 pub fn Turns.claim(t: Turns, n: u64) -> (u64, u64) {
     let from = std.num.min(t.claimed.fetch_add(n, .Relaxed), t.count)
     (from, std.num.min(from + n, t.count))
+}
+
+/// Room for the text of a share, from one that is written if there is any.
+pub fn Turns.spare_room(t: Turns) -> std.bytes.Bytes {
+    t.spare.with({ mut s => s.pop() ?? std.bytes.Bytes.new() })
 }
 
 /// Bytes of the shares that wait for their turn.
@@ -95,6 +103,10 @@ priv fn Turns.write_ready(t: Turns, goes_on: bool) -> Option<u64> needs { std.sy
             let _ = t.claimed.fetch_add(t.count, .Relaxed)
             return .None
         }
+        let room = std.mem.replace(mut share.out.buf, std.bytes.Bytes.new())
+        room.clear()
+        let held: Option<std.bytes.Bytes> = .Some(move room)
+        t.spare.with({ mut s => if std.mem.replace(mut held, .None) is .Some(b) { s.push(b) } })
         if share.later { return .Some(at) }
     }
 }
@@ -108,8 +120,9 @@ priv fn Desk.add(mut d: Desk, s: Share) -> bool needs { std.sys.Stdio } {
 
 /// Ends the output and gives the worst status of all shares.
 pub fn Turns.close(move t: Turns, mut out: Out) -> u8 fails { std.sys.IoError } {
-    let Turns { queue, desk, .. } = move t
+    let Turns { queue, desk, spare, .. } = move t
     let _ = queue.into_inner()
+    let _ = spare.into_inner()
     let Desk { out: written, status, trouble } = desk.into_inner()
     out = move written
     if move trouble is .Some(e) { fail e }

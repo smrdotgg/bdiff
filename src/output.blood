@@ -24,10 +24,10 @@ priv const CYAN: str = "\u{1b}[36m"
 priv const BOLD: str = "\u{1b}[1m"
 priv const PLAIN: str = "\u{1b}[0m"
 
-/// Appends a file name the way GNU diff writes one: as a C string when it holds a space, a quote
-/// or anything unprintable.
+/// Appends a file name the way GNU diff writes one on x86-64: as a C string when it holds a space,
+/// a quote, a control character or a byte outside ASCII.
 pub fn push_name(mut out: std.bytes.Bytes, name: [u8]) {
-    let plain = !name.any({ c => c <= ' ' || c >= 127 || c == '"' || c == '\\' })
+    let plain = !name.any({ c => c <= ' ' || c >= 128 || c == '"' || c == '\\' })
     if plain {
         out.push_bytes(name)
         return
@@ -46,7 +46,7 @@ pub fn push_name(mut out: std.bytes.Bytes, name: [u8]) {
             11 => out.push_str("\\v"),
             12 => out.push_str("\\f"),
             '\r' => out.push_str("\\r"),
-            _ if c < ' ' || c >= 127 => {
+            _ if c < ' ' || c >= 128 => {
                 out.push_byte('\\')
                 out.push_byte('0' + (c >> 6))
                 out.push_byte('0' + ((c >> 3) & 7))

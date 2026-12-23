@@ -6,7 +6,7 @@
 Fixed cases must print the same bytes and exit with the same status as GNU diff. Random edits must
 rebuild the new file byte for byte through GNU patch, in both formats and with every algorithm.
 """
-import argparse, os, random, shutil, subprocess, sys, tempfile
+import argparse, os, platform, random, shutil, subprocess, sys, tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -22,7 +22,13 @@ def run(cmd, cwd, stdin=None):
     return p.returncode, p.stdout, p.stderr
 
 
-def fixed_cases(root):
+def quotes_names_alike():
+    """GNU diff quotes odd names by the sign of C's char, and other versions have other rules."""
+    version = run(["diff", "--version"], ".")[1].split(b"\n")[0]
+    return platform.machine() == "x86_64" and version.endswith(b" 3.10")
+
+
+def fixed_cases(root, odd_names):
     def put(name, data):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -33,15 +39,16 @@ def fixed_cases(root):
     put("late2", b"x\n" * 2047 + b"y\0\n" + b"r\n" * 9000)
     put("long1", b"".join(b"%d\n" % i for i in range(200)))
     put("long2", b"".join(b"%d\n" % i for i in range(200) if i % 23).replace(b"50\n", b"50\nnew\n"))
-    put('q"t', b"A\n"); put("sp ace", b"B\n"); put("caf\u00e9", b"C\n"); put("back\\slash", b"D\n")
+    odd = ['q"t', "sp ace", "caf\u00e9", "back\\slash", "del\x7f", "tab\t"] if odd_names else []
+    for i, name in enumerate(odd): put(name, b"%d\n" % i)
     put("d1/s/x", b"1\n"); put("d2/s/x", b"2\n"); put("d1/a", b"a\nb\n"); put("d2/a", b"a\nb\n")
     put("d1/only/deep", b"q\n"); put("d2/new", b"n\n"); put("d1/z", b"file\n"); put("d2/z/f", b"dir\n")
-    put("d1/sp ace", b"1\n"); put("d2/sp ace", b"2\n"); put("d1/bin", b"\0a"); put("d2/bin", b"\0b")
+    if odd_names: put("d1/sp ace", b"1\n"); put("d2/sp ace", b"2\n")
+    put("d1/bin", b"\0a"); put("d2/bin", b"\0b")
     put("d1/none", b""); put("d2/none", b"full\n"); put("d1/void", b""); put("d2/void/f", b"1\n")
     (root / "d1/link").symlink_to("a"); (root / "d2/link").symlink_to("s/x")
     (root / "d1/dangling").symlink_to("nowhere"); (root / "d2/dangling").symlink_to("nowhere")
-    files = ["a", "b", "same", "empty", "bin1", "bin2", "late1", "late2", "long1", "long2", 'q"t',
-             "sp ace", "caf\u00e9", "back\\slash"]
+    files = ["a", "b", "same", "empty", "bin1", "bin2", "late1", "late2", "long1", "long2", *odd]
     for x in files:
         for y in files:
             for flags in ([], ["-u"], ["-q"], ["-s"], ["-U0"], ["-a", "-u"]):
@@ -79,7 +86,7 @@ def check_fixed(job):
     bad = total = 0
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        for i, (args, stdin) in enumerate(fixed_cases(root)):
+        for i, (args, stdin) in enumerate(fixed_cases(root, quotes_names_alike())):
             if i % parts != part: continue
             total += 1
             want = run(["diff", *args], root, stdin)
@@ -168,6 +175,7 @@ def main():
         for s in pool.map(check_random, jobs):
             for k, v in s.items(): total[k] = total.get(k, 0) + v
         cases, wrong = (sum(n) for n in zip(*(f.result() for f in fixed)))
+    if not quotes_names_alike(): print("left out names that this GNU diff quotes in its own way")
     print(f"fixed: {cases - wrong}/{cases} same bytes and status as GNU diff")
     print(f"random: {total['runs'] - total['bad']}/{total['runs']} patches rebuilt the new file")
     print(f"default algorithm: {total['same_text']}/{total['files']} patches identical to GNU's; "

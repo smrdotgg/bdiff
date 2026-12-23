@@ -35,7 +35,8 @@ priv struct Sheet {
 priv fn Sheet.open(mut out: Out, size: u64) -> Sheet {
     let room = std.mem.replace(mut out.buf, std.bytes.Bytes.new())
     let to = room.len()
-    room.resize(to + std.num.min(size, SHEET_BYTES) + SHEET_SLACK, 0)
+    let least = to + std.num.min(size, SHEET_BYTES) + SHEET_SLACK
+    room.resize(least, 0)
     Sheet { room: move room, to, held: out.held || out.paged, ends: [] }
 }
 
@@ -280,12 +281,26 @@ pub fn Job.is_plain(j: Job, out: Out) -> bool {
 /// `write_unified_slice` and `write_normal_slice` for lines that show as they are, without color.
 pub fn write_plain_slice(j: Job, shape: Shape, slice: Slice, size: u64, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = Sheet.open(mut out, size)
-    let written = try {
-        match shape {
-            .Lines => s.add_normal(j, slice)?,
-            .Hunks => s.add_unified(j, slice)?,
-        }
-    }
+    let written = try s.add_slice(j, shape, slice)
     s.close(mut out)
     written?
+}
+
+/// The same text for later, in `room`. What that holds is lost, but not worth clearing.
+pub fn plain_slice(j: Job, shape: Shape, slice: Slice, size: u64, move room: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Stdio } {
+    let least = size + SHEET_SLACK
+    if room.len() < least { room.resize(least, 0) }
+    let s = Sheet { room: move room, to: 0, held: true, ends: [] }
+    // Nothing is written yet, so nothing can go wrong.
+    let _ = try s.add_slice(j, shape, slice)
+    let Sheet { room: text, to, .. } = move s
+    text.truncate(to)
+    text
+}
+
+priv fn Sheet.add_slice(mut s: Sheet, j: Job, shape: Shape, slice: Slice) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match shape {
+        .Lines => s.add_normal(j, slice)?,
+        .Hunks => s.add_unified(j, slice)?,
+    }
 }

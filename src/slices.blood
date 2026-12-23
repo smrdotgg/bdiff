@@ -124,10 +124,17 @@ pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, s
     }
 }
 
-priv fn make_slice(j: Job, shape: Shape, slice: Slice, mut made: Out) needs { std.sys.Stdio } {
+/// Makes the text of a slice for later, in the room that some other text had.
+priv fn make_slice(j: Job, shape: Shape, slice: Slice, mut made: Out, move room: std.bytes.Bytes) needs { std.sys.Stdio } {
+    if j.is_plain(made) {
+        made.buf = plain_slice(j, shape, slice, SLICE_BYTES + SLICE_BYTES / 4, move room)
+        return
+    }
+    room.clear()
+    made.buf = move room
     made.buf.reserve(SLICE_BYTES + SLICE_BYTES / 4)
     // Nothing is written yet, so nothing can go wrong.
-    let _ = try write_slice(j, shape, slice, SLICE_BYTES + SLICE_BYTES / 4, mut made)
+    let _ = try write_slice(j, shape, slice, 0, mut made)
 }
 
 /// Writes slices of a wave until there are none left.
@@ -137,8 +144,7 @@ priv fn write_shares(j: Job, shape: Shape, wave: [Slice], turns: Turns, like: Ou
         if i == end { return }
         // The texts that are written make room for others, because new memory costs time.
         let made = Out.holding(like)
-        made.buf = turns.spare_room()
-        make_slice(j, shape, wave[i], mut made)
+        make_slice(j, shape, wave[i], mut made, turns.spare_room())
         let _ = turns.give(i, Share { out: move made })
     }
 }

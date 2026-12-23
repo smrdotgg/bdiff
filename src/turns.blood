@@ -71,7 +71,7 @@ pub fn Turns.claim(t: Turns, n: u64) -> (u64, u64) {
     (from, std.num.min(from + n, t.count))
 }
 
-/// Room for the text of a share, from one that is written if there is any.
+/// Room for the text of a share, from one that is written if there is any. It still holds that text.
 pub fn Turns.spare_room(t: Turns) -> std.bytes.Bytes {
     t.spare.with({ mut s => s.pop() ?? std.bytes.Bytes.new() })
 }
@@ -104,7 +104,6 @@ priv fn Turns.write_ready(t: Turns, goes_on: bool) -> Option<u64> needs { std.sy
             return .None
         }
         let room = std.mem.replace(mut share.out.buf, std.bytes.Bytes.new())
-        room.clear()
         let held: Option<std.bytes.Bytes> = .Some(move room)
         t.spare.with({ mut s => if std.mem.replace(mut held, .None) is .Some(b) { s.push(b) } })
         if share.later { return .Some(at) }

@@ -69,14 +69,15 @@ pub fn Lines.new() -> Lines { Lines { starts: [], hashes: [], kept: [], kept_ids
 pub const CHUNK: u64 = 8192
 
 /// Gives equal lines equal ids. A slot holds the number of an entry below as many bits of its hash
-/// as fit, so a lookup touches one cache line and never the text. Two different lines could share
-/// those bits, so callers compare the text before they trust a match.
+/// as fit, so most lines that it does not stand for are told apart there. Two different lines could
+/// share a hash, so callers compare the text before they trust a match.
 pub struct Table {
-    priv slots: Vec<u64>
+    priv slots: Vec<u32>
     /// Room for the lines that end in one chunk: where they end, and their hashes.
     priv ends: Vec<u32>
     priv found: Vec<u64>
-    /// A bit for each hash that occurs in the old window, and for each in the new one.
+    /// Two bits of one word for each hash that occurs in the old window, and for those of the new one that
+    /// the old one may have.
     priv old_marks: Vec<u64>
     priv new_marks: Vec<u64>
     /// One more than the largest id.
@@ -114,13 +115,13 @@ priv fn clear_lines(mut l: Lines) {
 }
 
 /// Clears the first `n` places, adding them if they are not there.
-priv fn zero_first(mut v: Vec<u64>, n: u64) {
+priv fn zero_first<T: std.Copy>(mut v: Vec<T>, n: u64, move zero: T) {
     if v.len() < n {
-        v = Vec.filled(n, 0)
+        v = Vec.filled(n, move zero)
         return
     }
     let first = v.slice_mut(0, n)
-    first.fill(0)
+    first.fill(zero)
 }
 
 /// Writes to `ends` where the lines that end in `d[from..to]` do, counted from `base`, and gives their number.
@@ -214,13 +215,18 @@ pub fn Table.grow(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from
     t.join()
 }
 
-/// Sets a bit of `marks` for each hash. The top `bits` of a hash choose it.
+/// The two bits of a word that stand for a hash. Its top `bits - 6` bits choose the word.
+@inline(always)
 @overflow(wrap)
-priv fn mark(mut marks: [u64], bits: u64, hashes: [u64]) {
-    for h in hashes { marks[h >> (70 - bits)] |= 1u64 << (h >> (64 - bits) & 63) }
+priv fn both_bits(word: u64, bits: u64, h: u64) -> u64 { word >> (h >> (64 - bits) & 63) & word >> (h >> (58 - bits) & 63) & 1 }
+
+@inline(always)
+@overflow(wrap)
+priv fn mark(mut marks: [u64], bits: u64, h: u64) {
+    marks[h >> (70 - bits)] |= 1u64 << (h >> (64 - bits) & 63) | 1u64 << (h >> (58 - bits) & 63)
 }
 
-/// The numbers of the lines whose bit is set in `marks`.
+/// The numbers of the lines whose bits are set in `marks`.
 @overflow(wrap)
 priv fn marked(marks: [u64], bits: u64, hashes: [u64]) -> Vec<u32> {
     let picked: Vec<u32> = Vec.filled(hashes.len, 0)
@@ -229,7 +235,7 @@ priv fn marked(marks: [u64], bits: u64, hashes: [u64]) -> Vec<u32> {
     for i in 0..hashes.len {
         let h = hashes[i]
         if n < to.len { to[n] = i.to_u32() }
-        n += marks[h >> (70 - bits)] >> (h >> (64 - bits) & 63) & 1
+        n += both_bits(marks[h >> (70 - bits)], bits, h)
     }
     picked.truncate(n)
     picked
@@ -238,83 +244,102 @@ priv fn marked(marks: [u64], bits: u64, hashes: [u64]) -> Vec<u32> {
 /// Finds the lines that both windows have. No edit script can keep the rest.
 @overflow(wrap)
 priv fn Table.join(mut t: Table) {
-    let most = std.num.max(t.old.hashes.len(), t.new.hashes.len())
-    // Most lines that the other window lacks have a bit of their own, and are done without a lookup.
+    let (old_lines, new_lines) = (t.old.hashes.len(), t.new.hashes.len())
+    // Most lines that the other window lacks have bits of their own, and are done without a lookup.
     let bits: u64 = 9
-    while (1u64 << bits) < 8 * most { bits += 1 }
-    zero_first(mut t.old_marks, 1u64 << (bits - 6))
-    zero_first(mut t.new_marks, 1u64 << (bits - 6))
-    let old_marks = t.old_marks.slice_mut(0, 1u64 << (bits - 6))
-    mark(mut old_marks, bits, t.old.hashes)
-    let new_marks = t.new_marks.slice_mut(0, 1u64 << (bits - 6))
-    mark(mut new_marks, bits, t.new.hashes)
-    t.old.kept = marked(t.new_marks, bits, t.old.hashes)
+    while (1u64 << bits) < 8 * std.num.max(old_lines, new_lines) { bits += 1 }
+    let words = 1u64 << (bits - 6)
+    zero_first(mut t.old_marks, words, 0)
+    let old_marks = t.old_marks.slice_mut(0, words)
+    for h in t.old.hashes { mark(mut old_marks, bits, h) }
     t.new.kept = marked(t.old_marks, bits, t.new.hashes)
+    if t.new.kept.len() >= new_lines - new_lines / 8 && old_lines <= new_lines + new_lines / 8 {
+        // Then the new window has most lines of the old one too, and looking for the others takes longer
+        // than keeping them for now.
+        t.old.kept = [i.to_u32() for i in 0..old_lines]
+    } else {
+        zero_first(mut t.new_marks, words, 0)
+        let new_marks = t.new_marks.slice_mut(0, words)
+        for i in t.new.kept { mark(mut new_marks, bits, t.new.hashes[i.to_u64()]) }
+        t.old.kept = marked(t.new_marks, bits, t.old.hashes)
+    }
     let slot_bits: u64 = 4
     while (1u64 << slot_bits) < 2 * t.old.kept.len() { slot_bits += 1 }
-    zero_first(mut t.slots, 1u64 << slot_bits)
+    zero_first(mut t.slots, 1u64 << slot_bits, 0)
     let slots = t.slots.slice_mut(0, 1u64 << slot_bits)
     t.old.kept_ids = enter_lines(mut slots, slot_bits, t.old.hashes, t.old.kept)
     // For each entry zero, or its id once a new line has asked for it.
     let shared: Vec<u32> = Vec.filled(t.old.kept.len() + 1, 0)
-    t.count = ask_lines(t.slots.view_of()[..1u64 << slot_bits], slot_bits, mut shared, mut t.new)
-    let l = std.mem.replace(mut t.old, Lines.new())
-    keep_shared(mut l, shared)
-    t.old = move l
+    t.count = ask_lines(t.slots.view_of()[..1u64 << slot_bits], slot_bits, t.old, mut shared, mut t.new)
+    keep_shared(mut t.old, shared)
+}
+
+/// The bits of a slot that hold the number of an entry, in a table of `1 << bits` slots. The others hold bits
+/// of its hash.
+@inline(always)
+priv fn entry_mask(bits: u64) -> u32 { if bits >= 32 { std.u32.MAX } else { (1u32 << bits.to_u32()) - 1 } }
+
+/// The slot of the hash `h`, or the free one where it belongs. Entry `e` stands for line `kept[e - 1]`.
+@inline(always)
+@overflow(wrap)
+priv fn find_slot(slots: [u32], bits: u64, hashes: [u64], kept: [u32], h: u64) -> u64 {
+    let mask = entry_mask(bits)
+    let slot = h >> (64 - bits)
+    loop {
+        let e = slots[slot]
+        if e == 0 || ((e ^ h.to_u32()) & ~mask == 0 && hashes[kept[(e & mask).to_u64() - 1].to_u64()] == h) { return slot }
+        slot = (slot + 1) & ((1u64 << bits) - 1)
+    }
 }
 
 /// Puts the lines `kept` into an empty table, and gives the number of the entry each one has. Equal lines share
 /// the entry of the first, and entries count from one.
 @overflow(wrap)
-priv fn enter_lines(mut slots: [u64], bits: u64, hashes: [u64], kept: [u32]) -> Vec<u32> {
-    let mask = (1u64 << bits) - 1
+priv fn enter_lines(mut slots: [u32], bits: u64, hashes: [u64], kept: [u32]) -> Vec<u32> {
+    let mask = entry_mask(bits)
     let entries: Vec<u32> = Vec.filled(kept.len, 0)
     let to = entries.view_of_mut()
     for k in 0..kept.len {
         let h = hashes[kept[k].to_u64()]
-        let slot = h >> (64 - bits)
-        let entry = k + 1
-        loop {
-            let e = slots[slot]
-            if e == 0 {
-                slots[slot] = (h & ~mask) | entry
-                break
-            }
-            if (e ^ h) & ~mask == 0 {
-                entry = e & mask
-                break
-            }
-            slot = (slot + 1) & mask
-        }
-        to[k] = entry.to_u32()
+        let slot = find_slot(slots, bits, hashes, kept, h)
+        let e = slots[slot]
+        let entry = if e == 0 { (k + 1).to_u32() } else { e & mask }
+        if e == 0 { slots[slot] = (h.to_u32() & ~mask) | entry }
+        to[k] = entry
     }
     entries
 }
 
-/// Looks up the lines `l.kept`, drops those that have no entry, and gives one more than the largest id.
+/// Looks up the lines `l.kept` among those of `old`, whose `kept_ids` are entries. Drops those that have no
+/// entry, and gives one more than the largest id.
 @overflow(wrap)
-priv fn ask_lines(slots: [u64], bits: u64, mut shared: [u32], mut l: Lines) -> u64 {
-    let mask = (1u64 << bits) - 1
+priv fn ask_lines(slots: [u32], bits: u64, old: Lines, mut shared: [u32], mut l: Lines) -> u64 {
+    let mask = entry_mask(bits)
     let count: u32 = 0
     let ids: Vec<u32> = Vec.filled(l.kept.len(), 0)
     let to = ids.view_of_mut()
     let kept = l.kept.view_of_mut()
+    let (hashes, places, entries) = (old.hashes.view_of(), old.kept.view_of(), old.kept_ids.view_of())
     let n: u64 = 0
+    // Most lines equal the one behind the last that was found.
+    let next: u64 = 0
     for k in 0..kept.len {
         let line = kept[k]
         let h = l.hashes[line.to_u64()]
-        let slot = h >> (64 - bits)
-        let e = slots[slot]
-        while e != 0 && (e ^ h) & ~mask != 0 {
-            slot = (slot + 1) & mask
-            e = slots[slot]
+        let entry: u32 = 0
+        if next < places.len && hashes[places[next].to_u64()] == h {
+            entry = entries[next]
+            next += 1
+        } else {
+            entry = slots[find_slot(slots, bits, hashes, places, h)] & mask
+            if entry == 0 { continue }
+            next = entry.to_u64()
         }
-        if e == 0 { continue }
-        let id = shared[e & mask]
+        let id = shared[entry.to_u64()]
         if id == 0 {
             count += 1
             id = count
-            shared[e & mask] = id
+            shared[entry.to_u64()] = id
         }
         kept[n] = line
         to[n] = id

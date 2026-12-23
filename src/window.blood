@@ -1,5 +1,8 @@
 namespace bdiff
 
+/// The longest window, which keeps offsets inside 32 bits.
+priv const WINDOW_LIMIT: u64 = 4_026_531_840
+
 /// `len` equal lines in a row, by line number within the window.
 @derive(Copy)
 priv struct Span { x: u32, y: u32, len: u32 }
@@ -13,9 +16,10 @@ pub struct Window {
 
 pub fn Window.new() -> Window { Window { table: Table.new(), graph: Graph.new(), spans: [] } }
 
-/// The end of a window of about `size` bytes from `at`, on a line boundary.
+/// The end of a window of about `size` bytes from `at`, on a line boundary. It takes the rest too if
+/// that is no longer than the window, which saves a round.
 priv fn window_end(d: [u8], at: u64, end: u64, size: u64) -> u64 {
-    if end - at <= size { end } else { next_line(d, at + size, end) }
+    if end - at <= std.num.min(size * 2, WINDOW_LIMIT) { end } else { next_line(d, at + size, end) }
 }
 
 /// Compares the next `size` bytes of both files by hashed lines, records what that settles and
@@ -28,7 +32,7 @@ pub fn search_window(t: Texts, mut w: Window, mut script: Script, mut from: Plac
     let b_to = window_end(t.b, from.y, t.b_end, size)
     let whole = a_to == t.a_end && b_to == t.b_end
     if !more { w.table.clear() }
-    w.table.grow(t.a, from.x, a_to, t.b, from.y, b_to)
+    w.table.grow(t.a, from.x, a_to, t.b, from.y, b_to, whole)
     w.graph.solve(w.table.old.kept_ids, w.table.new.kept_ids, w.table.ids(), method)
     w.spans.clear()
     line_spans(w.graph.matches, w.table.old.kept, w.table.new.kept, mut w.spans)

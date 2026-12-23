@@ -1,8 +1,5 @@
 namespace bdiff
 
-/// Windows grow no further than this, which keeps offsets inside 32 bits.
-priv const WINDOW_MAX: u64 = 4_026_531_840
-
 /// What `compare` may trade for speed or shape.
 @derive(Copy)
 pub struct Search {
@@ -56,8 +53,8 @@ priv fn search_nearby(t: Texts, method: Method, first_window: u64, mut script: S
         }
         let size = first_window
         let more = false
-        while !search_window(t, mut window, mut script, mut from, size, more, method, size == WINDOW_MAX) {
-            size = std.num.min(size * 4, WINDOW_MAX)
+        while !search_window(t, mut window, mut script, mut from, size, more, method, size == WINDOW_LIMIT) {
+            size = std.num.min(size * 4, WINDOW_LIMIT)
             more = true
         }
         if from.x == t.a_end && from.y == t.b_end { return }
@@ -68,6 +65,6 @@ priv fn search_nearby(t: Texts, method: Method, first_window: u64, mut script: S
 priv fn search_everything(t: Texts, method: Method, mut script: Script, mut from: Place) {
     let window = Window.new()
     while from.x < t.a_end || from.y < t.b_end {
-        let _ = search_window(t, mut window, mut script, mut from, WINDOW_MAX, false, method, true)
+        let _ = search_window(t, mut window, mut script, mut from, WINDOW_LIMIT, false, method, true)
     }
 }

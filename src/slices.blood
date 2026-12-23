@@ -4,6 +4,9 @@ namespace bdiff
 priv const SLICE_BYTES: u64 = 262_144
 /// What a change adds to its text, about.
 priv const CHANGE_BYTES: u64 = 64
+/// Text that waits to be written from which on fewer tasks make more of it, and how many of them go on.
+priv const WAITING_ENOUGH: u64 = 2_097_152
+priv const LASTING_TASKS: u64 = 3
 /// Cuts made at the same time, so that a slow reader does not leave all of the output in memory.
 priv const WAVE: u64 = 128
 
@@ -118,7 +121,7 @@ pub fn write_slices(j: Job, shape: Shape, mut out: Out) needs { std.sys.Stdio, s
     while done < slices.len() {
         let wave = slices[done..std.num.min(done + WAVE, slices.len())]
         let turns = Turns.open(wave.len, mut out)
-        std.tasks.parallel_for(std.num.min(tasks, wave.len), { _ => write_shares(j, shape, wave, turns, like) })
+        std.tasks.parallel_for(std.num.min(tasks, wave.len), { i => write_shares(j, shape, wave, turns, like, i < LASTING_TASKS) })
         let _ = turns.close(mut out)?
         done += wave.len
     }
@@ -137,9 +140,10 @@ priv fn make_slice(j: Job, shape: Shape, slice: Slice, mut made: Out, move room:
     let _ = try write_slice(j, shape, slice, 0, mut made)
 }
 
-/// Writes slices of a wave until there are none left.
-priv fn write_shares(j: Job, shape: Shape, wave: [Slice], turns: Turns, like: Out) needs { std.sys.Stdio } {
-    loop {
+/// Writes slices of a wave until there are none left. A task that does not `last` stops when so much text waits
+/// that writing it is what takes long. More of it would only need more memory.
+priv fn write_shares(j: Job, shape: Shape, wave: [Slice], turns: Turns, like: Out, last: bool) needs { std.sys.Stdio } {
+    while last || turns.waiting_bytes() < WAITING_ENOUGH {
         let (i, end) = turns.claim(1)
         if i == end { return }
         // The texts that are written make room for others, because new memory costs time.

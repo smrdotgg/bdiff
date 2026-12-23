@@ -23,6 +23,9 @@ pub struct Trail {
 
 pub fn Trail.new() -> Trail { Trail { rows: [], ranks: [], old: Listing.new(), new: Listing.new() } }
 
+/// Steps of a search from which on it pays to list lines. Before that, the equal lines between changes
+/// take longer to list than they save.
+priv const UNLISTED_STEPS: u64 = 128
 /// The most lines of a listing.
 priv const LISTED_MOST: u64 = 8192
 /// The first lines of a text from some place on. Entry `i` has the start of line `i`, and its first 8 bytes
@@ -113,7 +116,9 @@ pub fn repeats(d: [u8], from: u64, end: u64) -> bool {
 /// so files that differ in few places cost one pass. The lines at `from` differ. Records what it settles in
 /// `script` and moves `from`. Gives up after `budget` steps, leaving both untouched.
 pub fn search_direct(t: Texts, mut trail: Trail, mut script: Script, mut from: Place, budget: u64, anchors: bool) -> Found {
-    search_listed(t, mut trail, mut script, mut from, budget, anchors) ?? search_unlisted(t, mut trail, mut script, mut from, budget, anchors)
+    let found = search_unlisted(t, mut trail, mut script, mut from, budget, std.num.min(budget, UNLISTED_STEPS), anchors)
+    if !(found is .TooFar) || budget <= UNLISTED_STEPS { return found }
+    search_listed(t, mut trail, mut script, mut from, budget, anchors) ?? search_unlisted(t, mut trail, mut script, mut from, budget, budget, anchors)
 }
 
 /// `search_direct` with the lines listed that it looks at again and again. It gives up without a result if
@@ -249,8 +254,8 @@ priv fn Trail.record_listed(trail: Trail, mut script: Script, mut from: Place, r
 /// Line `i` as a change.
 priv fn Listing.run_at(l: Listing, i: u64, unchanged: u64) -> Run { Run { unchanged, count: 1, at: l.starts[i], bytes: l.starts[i + 1] - l.starts[i] } }
 
-/// `search_direct` that lists no lines.
-priv fn search_unlisted(t: Texts, mut trail: Trail, mut script: Script, mut from: Place, budget: u64, anchors: bool) -> Found {
+/// `search_direct` that lists no lines. It ends after `most` steps, if that is less than `budget`.
+priv fn search_unlisted(t: Texts, mut trail: Trail, mut script: Script, mut from: Place, budget: u64, most: u64, anchors: bool) -> Found {
     let a = t.a
     let b = t.b
     trail.rows.clear()
@@ -262,7 +267,7 @@ priv fn search_unlisted(t: Texts, mut trail: Trail, mut script: Script, mut from
     loop {
         row += 1
         steps += row + 1
-        if steps > budget || compared > compare_limit { return .TooFar }
+        if steps > most || compared > compare_limit { return .TooFar }
         let before = row * (row - 1) / 2
         let best: u64 = 0
         let best_at: u64 = 0

@@ -50,8 +50,11 @@ test "a search gives the same whether it lists lines or not" (seed: u64) {
         if from.x == t.a_end && from.y == t.b_end { continue }
         let (here, there) = (from, from)
         let budget = [64u64, 700, 8192][r.below(3)]
-        let found = search_unlisted(t, mut trail, mut one, mut here, budget, round % 5 != 0)
+        let found = search_unlisted(t, mut trail, mut one, mut here, budget, budget, round % 5 != 0)
         let listed = search_listed(t, mut trail, mut other, mut there, budget, round % 5 != 0)
+        let (third, end) = (Script.new(), from)
+        assert search_direct(t, mut trail, mut third, mut end, budget, round % 5 != 0) == found && end == here
+        assert one.old == third.old && one.new == third.new
         let .Some(f) = listed else {
             seen[3] += 1
             assert other.is_empty() && there == from

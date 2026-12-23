@@ -66,7 +66,8 @@ priv fn Sheet.ask(mut s: Sheet, n: u64) needs { std.sys.Stdio } fails { std.sys.
 
 @inline(never)
 priv fn Sheet.turn(mut s: Sheet, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !s.held {
+    // A little text waits for more, so that a short output is a single write.
+    if !s.held && s.to >= SHEET_BYTES / 2 {
         std.sys.Stdio.write_out(s.room.view_of()[..s.to])?
         s.to = 0
     }

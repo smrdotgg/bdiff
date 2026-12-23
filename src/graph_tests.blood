@@ -147,3 +147,40 @@ test "lines without an equal on the other side change nothing" (seed: u64) {
         assert checked_length(g, xs, ys) == slow_lcs(xs, ys)
     }
 }
+
+test "whole runs make the same chain as their lines" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (stacks, piles, links, more): (Vec<Stack>, Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [], [])
+    let longest: u64 = 0
+    for round in 0..300u64 {
+        // Blocks of the old file in some order, with gaps on both sides.
+        let count = 1 + r.below(12 + round % 60)
+        let sizes = [1 + r.below(1 + round % 9) for _ in 0..count]
+        let order = [i for i in 0..count]
+        for _ in 0..r.below(1 + count) {
+            let (i, j) = (r.below(count), r.below(count))
+            let x = order[i]
+            order[i] = order[j]
+            order[j] = x
+        }
+        let starts: Vec<u64> = Vec.filled(count, 0)
+        let y: u64 = 0
+        for i in order {
+            starts[i] = y
+            y += sizes[i] + r.below(2)
+        }
+        let runs: Vec<Match> = []
+        let x: u64 = 0
+        for i in 0..count {
+            for k in 0..sizes[i] { add_pair(mut runs, (x + k).to_u32(), (starts[i] + k).to_u32()) }
+            x += sizes[i] + r.below(2)
+        }
+        let least = r.below(12)
+        let (whole, single): (Vec<Match>, Vec<Match>) = ([], [])
+        let found = chain_runs(runs, least, mut stacks, mut links, mut whole)
+        assert found == chain_lines(runs, least, mut piles, mut more, mut single)
+        assert whole == single
+        longest = std.num.max(longest, whole.len())
+    }
+    assert longest > 5
+}

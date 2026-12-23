@@ -84,19 +84,18 @@ priv fn equal_blocks(a: [u8], x: u64, b: [u8], y: u64, n: u64, mut lines: u64) -
     i
 }
 
-/// Bytes of the pages that `equal_pages` compares at the same time, and those of one.
-pub const PAGES_BYTES: u64 = 16_384
+/// Bytes that `equal_pages` compares in one go: four pages.
+priv const PAGES_BYTES: u64 = 16_384
 priv const PAGE_BYTES: u64 = 4096
 
-/// Whether `a` and `b`, which are equally long, are equal. With `many` it goes through four pages at the same
-/// time. A processor fetches bytes ahead only as far as the page goes, so some have more of them ready then.
-pub fn equal_pages(a: [u8], b: [u8], many: bool) -> bool
+/// Whether `a` and `b`, which are equally long, are equal. It goes through four pages at the same time: a processor
+/// fetches bytes ahead only as far as the page goes, and some have more of them ready then.
+pub fn equal_pages(a: [u8], b: [u8]) -> bool
     requires a.len == b.len
 {
     let i: u64 = 0
     while i + PAGES_BYTES <= a.len && i + PAGES_BYTES <= b.len {
-        let (p, q) = (a[i..i + PAGES_BYTES], b[i..i + PAGES_BYTES])
-        if !(if many { equal_side_by_side(p, q) } else { equal_in_order(p, q) }) { return false }
+        if !equal_side_by_side(a, b, i) { return false }
         i += PAGES_BYTES
     }
     std.bytes.eq(a[i..], b[i..])
@@ -109,29 +108,28 @@ priv fn unlike_64(p: [u8], q: [u8], i: u64) -> simd<u8, 32> {
     (std.simd.u8x32.load(p, i) ^ std.simd.u8x32.load(q, i)) | (std.simd.u8x32.load(p, i + 32) ^ std.simd.u8x32.load(q, i + 32))
 }
 
-@inline(never)
+/// Whether the `PAGES_BYTES` at `at` are equal. Each page is a slice whose length the compiler knows, so that it checks
+/// no bounds in the loop.
+@inline(always)
 @overflow(wrap)
-priv fn equal_in_order(p: [u8], q: [u8]) -> bool {
+priv fn equal_side_by_side(a: [u8], b: [u8], at: u64) -> bool {
+    let (p0, q0) = (page(a, at), page(b, at))
+    let (p1, q1) = (page(a, at + PAGE_BYTES), page(b, at + PAGE_BYTES))
+    let (p2, q2) = (page(a, at + 2 * PAGE_BYTES), page(b, at + 2 * PAGE_BYTES))
+    let (p3, q3) = (page(a, at + 3 * PAGE_BYTES), page(b, at + 3 * PAGE_BYTES))
     let i: u64 = 0
-    while i + 128 <= p.len && i + 128 <= q.len {
-        if ((unlike_64(p, q, i) | unlike_64(p, q, i + 64)) != 0u8).bitmask() != 0 { return false }
-        i += 128
-    }
-    true
-}
-
-@inline(never)
-@overflow(wrap)
-priv fn equal_side_by_side(p: [u8], q: [u8]) -> bool {
-    let i: u64 = 0
-    while i < PAGE_BYTES && i + 3 * PAGE_BYTES + 64 <= p.len && i + 3 * PAGE_BYTES + 64 <= q.len {
-        let front = unlike_64(p, q, i) | unlike_64(p, q, i + PAGE_BYTES)
-        let back = unlike_64(p, q, i + 2 * PAGE_BYTES) | unlike_64(p, q, i + 3 * PAGE_BYTES)
+    while i < PAGE_BYTES {
+        let front = unlike_64(p0, q0, i) | unlike_64(p1, q1, i)
+        let back = unlike_64(p2, q2, i) | unlike_64(p3, q3, i)
         if ((front | back) != 0u8).bitmask() != 0 { return false }
         i += 64
     }
     true
 }
+
+@inline(always)
+@overflow(wrap)
+priv fn page(d: [u8], at: u64) -> [u8] { d[at..at + PAGE_BYTES] }
 
 /// How far `a[x..x_end]` and `b[y..y_end]` agree, rounded down to whole lines. A last line
 /// without a newline counts only when both ranges end with it.

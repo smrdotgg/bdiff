@@ -107,6 +107,8 @@ pub struct Options {
     pub palette: Option<std.bytes.Bytes> = .None
     /// Whether to act as if the output were a terminal.
     pub presume_tty: bool = false
+    /// The user wants a single task.
+    pub one_task: bool = false
     pub labels: Vec<std.bytes.Bytes> = []
     /// Print columns of `-y`.
     pub width: u64 = 130

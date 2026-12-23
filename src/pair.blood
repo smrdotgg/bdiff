@@ -248,7 +248,7 @@ pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> O
         return .Some(DIFFERENT)
     }
     // Asking for the number of cores takes longer than comparing small files.
-    let alone = ((a.info is .Some(x) && x.len >= SHARED_FROM) || (b.info is .Some(y) && y.len >= SHARED_FROM)) && std.tasks.Tasks.width() == 1
+    let alone = ((a.info is .Some(x) && x.len >= SHARED_FROM) || (b.info is .Some(y) && y.len >= SHARED_FROM)) && (o.one_task || std.tasks.Tasks.width() == 1)
     // Where the system maps files at once, one task needs no look at them before.
     let equal_large = !same && !shows_all && exact && (!alone || !maps_at_once() || o.brief) && !(o.format is .Ed || o.format is .ForwardEd)
         && a.info is .Some(x) && b.info is .Some(y) && x.kind is std.sys.FileKind.File && y.kind is std.sys.FileKind.File

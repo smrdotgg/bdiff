@@ -192,6 +192,7 @@ priv fn run(words: Vec<std.bytes.Bytes>) -> u8
         .Never => false,
         .Auto => o.presume_tty || (std.sys.Stdio.is_tty(1) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb"),
     }
+    o.one_task = std.sys.Env.var("BLOOD_THREADS") is .Some("1")
     if color && o.palette is .Some(p) { color = read_palette(mut o, p.view_of()) }
     let out = Out.new(color, program())
     out.paged = o.paginate

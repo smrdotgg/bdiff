@@ -107,6 +107,8 @@ pub fn repeats(d: [u8], from: u64, end: u64) -> bool {
         }
         let span = starts[0] - starts[24 - period]
         let shift = starts[0] - starts[period]
+        // Long lines at the end may have nothing of their length before them.
+        if span + shift > end - from { continue }
         if span > 0 && std.bytes.eq(d[starts[0] - span..starts[0]], d[starts[0] - span - shift..starts[0] - shift]) { return true }
     }
     false

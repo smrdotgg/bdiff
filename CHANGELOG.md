@@ -2,10 +2,12 @@
 
 ## 0.3.1
 
-Fixes a wrong diff, so please update from 0.3.0.
+Fixes a wrong diff of 0.3.0 and a crash of all releases, so please update.
 
 - If a file of about 1 MB or more had no newline at its end and the new version had one, 0.3.0 wrote a diff
   that left an extra blank line after `patch`. Earlier releases did not.
+- bdiff stopped with an error, and without a diff, for some files in which a very long line comes soon after
+  many short ones.
 - On one core, most large files compare 1.4 to 2 times as fast. Files with moved blocks or many
   repeated lines are faster on all cores too.
 - Small files and small directories compare faster: bdiff no longer asks for the number of cores first.

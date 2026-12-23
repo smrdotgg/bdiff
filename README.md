@@ -138,7 +138,7 @@ two are bdiff's own. The exit status is 0 for no differences, 1 for some and 2 f
 
 These tests run on every push:
 
-- [`tests/options.py`](tests/options.py) gives bdiff and GNU diff 3.10 the same files and options, 2,600
+- [`tests/options.py`](tests/options.py) gives bdiff and GNU diff 3.10 the same files and options, 2,700
   fixed command lines and thousands of random ones. Output, error messages and exit status must be the
   same byte for byte. The files are made so that only one shortest diff exists.
 - [`tests/workflows.py`](tests/workflows.py) runs programs that call `diff`, once with each: `patch`, `ed`,
@@ -149,6 +149,8 @@ These tests run on every push:
   never write a longer diff than `diff --minimal`.
 - [`tests/parallel.py`](tests/parallel.py) compares files of several megabytes with 1, 3 and 8 tasks. The
   output must be the same each time, and GNU `patch` must rebuild the new file from it.
+- [`tests/shapes.py`](tests/shapes.py) compares files of odd shapes, such as a very long line among short
+  ones or blocks that repeat. Every diff must rebuild the new file.
 
 What differs:
 
@@ -177,6 +179,7 @@ python3 tests/options.py    # these need GNU diff 3.10 and GNU patch
 python3 tests/workflows.py
 python3 tests/parity.py
 python3 tests/parallel.py
+python3 tests/shapes.py
 ```
 
 ## License

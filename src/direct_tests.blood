@@ -66,3 +66,35 @@ test "a search gives the same whether it lists lines or not" (seed: u64) {
     }
     for n in seen { assert n > 0 }
 }
+
+test "lines repeat when each is like the one a few lines before" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let seen: [u64; 2] = [0; 2]
+    for round in 0..2000u64 {
+        // A short text may end in lines that are longer than all before them.
+        let period = 1 + r.below(10)
+        let kinds: Vec<u64> = []
+        for i in 0..25 + r.below(50) {
+            let fresh = i < period || r.below([5u64, 60, 100_000][round % 3]) == 0
+            kinds.push(if !fresh { kinds[i - period] } else if r.below(4) == 0 { 400 + r.below(3) } else { r.below(3) })
+        }
+        let text = std.bytes.Bytes.new()
+        if r.below(2) == 0 { text.push_str("before\n") }
+        let from = text.len()
+        for kind in kinds {
+            // No line is the end of another one.
+            text.push_byte('a' + (kind % 7).to_u8())
+            for _ in 0..kind { text.push_byte('x') }
+            text.push_byte('\n')
+        }
+        let expected = false
+        for p in 1..=8u64 {
+            let same = true
+            for i in kinds.len() - 24 + p..kinds.len() { same = same && kinds[i] == kinds[i - p] }
+            expected = expected || same
+        }
+        assert repeats(text.view_of(), from, text.len()) == expected
+        seen[if expected { 1 } else { 0 }] += 1
+    }
+    assert seen[0] > 100 && seen[1] > 100
+}

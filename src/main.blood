@@ -1,15 +1,28 @@
 namespace bdiff
 
-priv fn complain(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bdiff: $message") }
+/// The name this program was called by, which goes before every complaint.
+priv fn program() -> str needs { std.sys.Env } {
+    if std.os.argv0_bytes() is .Some(name) { std.text.from_utf8_lossy(name.view_of()) } else { "bdiff" }
+}
+
+priv fn complain(message: str) needs { std.sys.Stdio, std.sys.Env } { std.sys.Stdio.eprintln("${program()}: $message") }
 
 /// Looks up both sides. Each one that cannot be read is reported, and then there is no pair.
-priv fn find_pair(a: std.path.OsPath, b: std.path.OsPath, may_miss: bool, mut out: Out) -> Option<(Side, Side)>
-    needs { std.sys.Fs, std.sys.Stdio }
+priv fn find_pair(o: Options, a: std.path.OsPath, b: std.path.OsPath, mut out: Out) -> Option<(Side, Side)>
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
 {
-    let x = try find_side(a, may_miss)
-    let y = try find_side(b, may_miss)
+    if out.stdin_spent && (a.is_dash() || b.is_dash()) {
+        for dash in [a.is_dash(), b.is_dash()] { if dash { out.complain_io(std.sys.io_of(std.os.EBADF, "-")) } }
+        return .None
+    }
+    let x = try { if o.follow { find_side(a, o.new_file || o.new_first)? } else { find_link(a, o.new_file || o.new_first)? } }
+    let y = try { if o.follow { find_side(b, o.new_file)? } else { find_link(b, o.new_file)? } }
     if x is .Err(e) { out.complain_io(e) }
-    if y is .Err(e) { out.complain_io(e) }
+    if y is .Err(e) {
+        // With neither of them there, `-P` does not excuse the first.
+        if x is .Ok(p) && p.missing { out.complain_io(std.sys.io_of(std.os.ENOENT, a.to_str_lossy())) }
+        out.complain_io(e)
+    }
     match move x {
         .Ok(p) => match move y {
             .Ok(q) => .Some((move p, move q)),
@@ -19,58 +32,207 @@ priv fn find_pair(a: std.path.OsPath, b: std.path.OsPath, may_miss: bool, mut ou
     }
 }
 
-/// Compares the two operands. A file and a directory mean the file of that name inside it.
-priv fn diff_operands(o: Options, mut out: Out) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+/// Compares two operands. A file and a directory mean the file of that name inside it.
+priv fn diff_operands(o: Options, first: std.path.OsPath, second: std.path.OsPath, mut out: Out) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { Misuse, std.sys.IoError }
 {
-    let .Some(pair) = find_pair(o.files[0], o.files[1], o.new_file, mut out) else { return TROUBLE }
+    let .Some(pair) = find_pair(o, first, second, mut out) else { return TROUBLE }
     let (a, b) = move pair
     if a.missing && b.missing {
         out.complain_io(std.sys.io_of(std.os.ENOENT, a.path.to_str_lossy()))
         out.complain_io(std.sys.io_of(std.os.ENOENT, b.path.to_str_lossy()))
         return TROUBLE
     }
-    if (a.is_dir() || a.missing) && (b.is_dir() || b.missing) && (a.is_dir() || b.is_dir()) { return diff_dirs(o, a, b, mut out)? }
-    if (a.is_dir() && b.path.is_dash()) || (b.is_dir() && a.path.is_dash()) {
-        out.complain("cannot compare '-' to a directory")
-        return TROUBLE
+    if a.missing { a.kind = b.kind }
+    if b.missing { b.kind = a.kind }
+    if o.no_directory && a.is_dir() != b.is_dir() {
+        push_kinds(mut out, o, a, b)
+        return DIFFERENT
     }
-    if a.is_dir() && !b.missing { a = find_side(a.path.join(b.path.file_name() ?? []), o.new_file)? }
-    if b.is_dir() && !a.missing { b = find_side(b.path.join(a.path.file_name() ?? []), o.new_file)? }
+    if a.is_dir() && b.is_dir() {
+        if o.format is .Merged {
+            fail Misuse { message: "-D option not supported with directories", hint: false }
+        }
+        return diff_dirs(o, a, b, mut out)?
+    }
+    if (a.is_dir() && b.path.is_dash()) || (b.is_dir() && a.path.is_dash()) {
+        fail Misuse { message: "cannot compare '-' to a directory", hint: false }
+    }
+    if a.is_dir() { a = find_inside(o, a, b.path.file_name() ?? [])? }
+    if b.is_dir() { b = find_inside(o, b, a.path.file_name() ?? [])? }
     diff_files(o, a, b, false, mut out)? ?? TROUBLE
 }
 
+/// The value of the first of these variables that is set to something.
+priv fn first_set(names: [str]) -> str needs { std.sys.Env } {
+    for n in names {
+        let v = std.sys.Env.var(n) ?? ""
+        if v.len() > 0 { return v }
+    }
+    ""
+}
+
+priv fn setting() -> Setting needs { std.sys.Env } {
+    let characters = std.text.ascii_lower_str(first_set(["LC_ALL", "LC_CTYPE", "LANG"]))
+    let times = first_set(["LC_ALL", "LC_TIME", "LANG"])
+    Setting {
+        utf8: characters.ends_with("utf-8") || characters.ends_with("utf8")
+        old_times: times == "" || times == "C" || times == "POSIX"
+        posix: std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
+    }
+}
+
+/// The value of a hexadecimal digit, or 16.
+priv fn digit_of(c: u8) -> u32 {
+    if std.text.is_ascii_digit(c) { return (c - '0').to_u32() }
+    let low = c | 32
+    if low >= 'a' && low <= 'f' { (low - 'a').to_u32() + 10 } else { 16 }
+}
+
+/// The byte written as `text` from `at` on, in the notation of `LS_COLORS`: `\e`, `\033`, `\x1b`, `^[`
+/// or the byte itself.
+priv fn palette_byte(text: [u8], mut at: u64) -> Option<u8> {
+    let c = text[at]
+    at += 1
+    if c != '\\' && c != '^' { return .Some(c) }
+    if at == text.len { return .None }
+    let next = text[at]
+    at += 1
+    // GNU diff keeps the question mark of `^?`.
+    if c == '^' && next == '?' { at -= 1 }
+    if c == '^' { return .Some(if next == '?' { 127 } else { next & 31 }) }
+    let base: u32 = if next == 'x' || next == 'X' { 16 } else { 8 }
+    if base == 8 && !(next >= '0' && next <= '7') {
+        return .Some(match next {
+            'a' => 7,
+            'b' => 8,
+            'e' => 27,
+            'f' => 12,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            'v' => 11,
+            '?' => 127,
+            '_' => ' ',
+            _ => next,
+        })
+    }
+    if base == 8 { at -= 1 }
+    let value: u32 = 0
+    while at < text.len && digit_of(text[at]) < base {
+        value = (value * base + digit_of(text[at])) & 255
+        at += 1
+    }
+    .Some(value.to_u8())
+}
+
+/// Reads a palette such as `ad=32:de=31`. One that makes no sense turns colors off.
+priv fn read_palette(mut o: Options, palette: [u8]) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    let at: u64 = 0
+    while at < palette.len {
+        if palette[at] == ':' {
+            at += 1
+            continue
+        }
+        let name = palette[at..std.num.min(at + 2, palette.len)]
+        at += 3
+        let good = at <= palette.len && palette[at - 1] == '='
+        let code = std.bytes.Bytes.new()
+        code.push_str("\u{1b}[")
+        while good && at < palette.len && palette[at] != ':' {
+            if palette_byte(palette, mut at) is .Some(c) { code.push_byte(c) } else {
+                good = false
+                complain("unrecognized prefix: ${std.text.from_utf8_lossy(name)}")
+            }
+        }
+        code.push_byte('m')
+        if good {
+            let shown = std.text.from_utf8_lossy(code.view_of())
+            match std.text.from_utf8_lossy(name) {
+                "ad" => o.colors.added = shown,
+                "de" => o.colors.deleted = shown,
+                "hd" => o.colors.title = shown,
+                "ln" => o.colors.place = shown,
+                "rs" => o.colors.plain = shown,
+                _ => {
+                    good = false
+                    complain("unrecognized prefix: ${std.text.from_utf8_lossy(name)}")
+                },
+            }
+        }
+        if !good {
+            complain("unparsable value for --palette")
+            return false
+        }
+    }
+    true
+}
+
 priv fn run(words: Vec<std.bytes.Bytes>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { Misuse, std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { Misuse, std.sys.IoError }
 {
-    let o = parse_options(words)?
+    let o = parse_options(words, setting())?
     if o.help {
-        std.sys.Stdio.write_out(USAGE)?
+        std.sys.Stdio.write_out("Usage: ${program()} [OPTION]... FILES\n$USAGE")?
         return SAME
     }
     if o.version {
         std.sys.Stdio.write_out("$VERSION\n")?
         return SAME
     }
-    if o.files.len() < 2 {
-        let last = if words.len() == 0 { "bdiff" } else { shown(words[words.len() - 1]) }
+    if o.from_file is .Some(_) && o.to_file is .Some(_) { fail Misuse { message: "--from-file and --to-file both specified", hint: false } }
+    let one_by_one = o.from_file is .Some(_) || o.to_file is .Some(_)
+    if !one_by_one && o.files.len() < 2 {
+        let last = if words.len() == 0 { program() } else { std.text.from_utf8_lossy(words[words.len() - 1].view_of()) }
         fail Misuse { message: "missing operand after '$last'" }
     }
-    if o.files.len() > 2 { fail Misuse { message: "extra operand '${o.files[2].to_str_lossy()}'" } }
+    if !one_by_one && o.files.len() > 2 { fail Misuse { message: "extra operand '${o.files[2].to_str_lossy()}'" } }
     let color = match o.color {
         .Always => true,
         .Never => false,
-        .Auto => std.sys.Stdio.is_tty(1) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb",
+        .Auto => o.presume_tty || (std.sys.Stdio.is_tty(1) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb"),
     }
-    let out = Out.new(color)
-    let status = diff_operands(o, mut out) catch {
-        e => {
-            out.flush()?
-            fail e
+    if color && o.palette is .Some(p) { color = read_palette(mut o, p.view_of()) }
+    let out = Out.new(color, program())
+    out.paged = o.paginate
+    let status = try {
+        if !one_by_one { diff_operands(o, o.files[0], o.files[1], mut out)? } else {
+            let worst = SAME
+            for f in o.files {
+                let found = if o.from_file is .Some(from) { diff_reported_operands(o, std.path.OsPath.from_bytes(from.view_of()), f, mut out)? }
+                    else if o.to_file is .Some(to) { diff_reported_operands(o, f, std.path.OsPath.from_bytes(to.view_of()), mut out)? }
+                    else { SAME }
+                worst = std.num.max(worst, found)
+            }
+            worst
+        }
+    } catch {
+        Misuse { message, hint } => {
+            out.finish()?
+            fail Misuse { message, hint }
+        },
+        std.sys.IoError { kind, path } => {
+            out.finish()?
+            fail std.sys.IoError { kind, path }
         },
     }
-    out.flush()?
+    out.finish()?
     status
+}
+
+/// `diff_operands` where trouble with one pair does not stop the others.
+priv fn diff_reported_operands(o: Options, first: std.path.OsPath, second: std.path.OsPath, mut out: Out) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.tasks.Tasks } fails { Misuse, std.sys.IoError }
+{
+    try { diff_operands(o, first, second, mut out)? } catch {
+        std.sys.IoError { kind, path } => {
+            let e = std.sys.IoError { kind, path }
+            if e.path == "<stdout>" { fail e }
+            out.complain_io(e)
+            TROUBLE
+        },
+        Misuse { message, hint } => fail Misuse { message, hint },
+    }
 }
 
 pub fn main() -> u8 {
@@ -79,13 +241,13 @@ pub fn main() -> u8 {
         try { run(words)? } catch {
             Misuse { message, hint } => {
                 complain(message)
-                if hint { complain("Try 'bdiff --help' for more information.") }
+                if hint { complain("Try '${program()} --help' for more information.") }
                 TROUBLE
             },
             // The reader went away, as `bdiff a b | head` does. There is nobody left to tell.
             std.sys.IoError { kind, .. } if kind is .BrokenPipe => TROUBLE,
             std.sys.IoError { kind, path } => {
-                complain("$path: ${kind.message()}")
+                complain("${place_of(std.sys.IoError { kind, path })}: ${kind.message()}")
                 TROUBLE
             },
         }

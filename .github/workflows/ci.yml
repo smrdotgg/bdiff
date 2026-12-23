@@ -28,8 +28,16 @@ jobs:
       - run: blood check
       - run: blood test
       - run: blood build -o build/bdiff
+      - name: Compare every option with GNU diff
+        run: python3 tests/options.py --rounds 12000 --jobs 4 --seed "$GITHUB_RUN_NUMBER"
       - name: Compare with GNU diff and rebuild files with GNU patch
         run: python3 tests/parity.py --rounds 200 --seed "$GITHUB_RUN_NUMBER"
+      - name: Run programs that call diff
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq --no-install-recommends ed vim-nox emacs-nox dpkg-dev quilt colordiff rcs diffstat wdiff patchutils >/dev/null
+          python3 tests/workflows.py --need patch,ed,sdiff,diff3,git,shell,autoconf,vim,dpkg-source,quilt,colordiff,rcs,diffstat,emacs,wdiff,interdiff
       - name: Compare files beyond 4 GiB
         if: runner.os == 'Linux'
         run: python3 tests/large.py

@@ -1,0 +1,68 @@
+namespace bdiff
+
+priv fn found(pattern: str, line: str) -> bool fails { BadPattern } {
+    let r = Regex.parse(pattern, true)?
+    let room = Room.new()
+    r.finds(line, mut room)
+}
+
+priv fn complaint(pattern: str) -> str {
+    let made = try Regex.parse(pattern, true)
+    match made {
+        .Ok(_) => "",
+        .Err(BadPattern { why }) => why,
+    }
+}
+
+test "patterns find what GNU's basic regular expressions find" {
+    for (pattern, line) in [
+        ("", ""),
+        ("b", "abc"),
+        ("^a.c$", "abc"),
+        ("a*b\\+c\\?$", "xbb"),
+        ("\\(ab\\)\\{2,3\\}", "xababx"),
+        ("^\\(a\\|b\\)*c", "abbac"),
+        ("\\(.\\)\\1", "abccd"),
+        ("[[:digit:]a-c]x", "9x"),
+        ("[]x]y", "]y"),
+        ("\\<int\\>", "an int here"),
+        ("\\Bnt", "int"),
+        ("*a", "*a"),
+        ("^*a", "*a"),
+        ("a^b$$c", "a^b$$c"),
+        ("^h.llo", "h\u{e9}llo"),
+        ("q\nb", "abc"),
+    ] { assert found(pattern, line)? }
+    for (pattern, line) in [
+        ("^b", "abc"),
+        ("a$", "ab"),
+        ("\\(ab\\)\\{2\\}", "abxab"),
+        ("\\(.\\)\\1", "abcd"),
+        ("[^a-c]", "abc"),
+        ("\\<nt", "int"),
+        ("^h..llo", "h\u{e9}llo"),
+    ] { assert !found(pattern, line)? }
+}
+
+test "nested loops over nothing end" {
+    assert found("\\(a*\\)*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")?
+    assert !found("\\(\\(a*\\)*\\)*$$b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+}
+
+test "a pattern that makes no sense says why" {
+    assert complaint("\\(a") == "Unmatched ( or \\("
+    assert complaint("a\\)") == "Unmatched ) or \\)"
+    assert complaint("[a") == "Unmatched [, [^, [:, [., or [="
+    assert complaint("a\\") == "Trailing backslash"
+    assert complaint("\\(a\\)\\2") == "Invalid back reference"
+    assert complaint("[[:nope:]]") == "Invalid character class name"
+    assert complaint("a\\{2,1\\}") == "Invalid content of \\{\\}"
+}
+
+priv fn hits(pattern: str, name: str) -> bool { NamePattern.parse(pattern, false, true).matches(name) }
+
+test "-x patterns match whole names" {
+    assert hits("*.o", "main.o") && hits("*", ".hidden") && hits("a?c", "abc") && hits("[!b]x", "ax") && hits("\\*", "*") && hits("[a-c]*z", "bz")
+    assert !hits("*.o", "main.obj") && !hits("a", "ab") && !hits("[!b]x", "bx") && !hits("\\*", "a")
+    assert NamePattern.parse("READ*", true, true).matches("readme")
+}

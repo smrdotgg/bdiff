@@ -15,8 +15,10 @@ ALGORITHMS = [[], ["--minimal"], ["--patience"], ["--histogram"]]
 
 
 def run(cmd, cwd, stdin=None):
+    """Runs a command. bdiff goes by the name `diff`, which its messages start with."""
     try:
-        p = subprocess.run(cmd, cwd=cwd, input=stdin or b"", capture_output=True, env=ENV, timeout=10)
+        name = "diff" if os.path.basename(cmd[0]) == "bdiff" else cmd[0]
+        p = subprocess.run([name, *cmd[1:]], executable=cmd[0], cwd=cwd, input=stdin or b"", capture_output=True, env=ENV, timeout=10)
     except subprocess.TimeoutExpired:
         return -1, b"", b"timed out"
     return p.returncode, p.stdout, p.stderr
@@ -104,7 +106,6 @@ def check_fixed(job):
             total += 1
             want = run(["diff", *args], root, stdin)
             got = run([bdiff, *args], root, stdin)
-            got = (got[0], got[1], got[2].replace(b"bdiff", b"diff"))
             if got != want:
                 bad += 1
                 if bad <= 2: print(f"DIFFERS: diff {args}: {first_difference(want, got)}")

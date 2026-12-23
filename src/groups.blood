@@ -1,0 +1,304 @@
+namespace bdiff
+
+/// The format strings of `-D` and the `--…-format` options, each empty until one is given.
+pub struct Formats {
+    pub old_group: Option<std.bytes.Bytes> = .None
+    pub new_group: Option<std.bytes.Bytes> = .None
+    pub same_group: Option<std.bytes.Bytes> = .None
+    pub changed_group: Option<std.bytes.Bytes> = .None
+    pub old_line: Option<std.bytes.Bytes> = .None
+    pub new_line: Option<std.bytes.Bytes> = .None
+    pub same_line: Option<std.bytes.Bytes> = .None
+}
+
+/// Lines of one file that belong to a group.
+@derive(Copy)
+priv struct Part {
+    at: u64
+    end: u64
+    /// Lines before the part, and lines in it.
+    line: u64
+    count: u64
+}
+
+priv struct Group {
+    j: view Job
+    old: Part
+    new: Part
+}
+
+/// The number a letter stands for: lower case for the old file, upper case for the new one.
+priv fn Group.value(g: Group, letter: u8) -> Option<u64> {
+    let p = if std.text.is_ascii_upper(letter) { g.new } else { g.old }
+    match std.text.ascii_lower(letter) {
+        'e' => .Some(p.line),
+        'f' => .Some(p.line + 1),
+        'l' => .Some(p.line + p.count),
+        'm' => .Some(p.line + p.count + 1),
+        'n' => .Some(p.count),
+        _ => .None,
+    }
+}
+
+/// A `printf` number format: `%`, flags, width, precision and one of `doxX`.
+@derive(Copy)
+priv struct NumberFormat {
+    left: bool = false
+    zeros: bool = false
+    width: u64 = 0
+    digits: Option<u64> = .None
+    kind: u8 = 'd'
+}
+
+priv const WIDEST: u64 = 65_536
+
+/// Reads a number format from after its `%`, and leaves `at` on the letter that names the number.
+priv fn number_format(f: [u8], mut at: u64) -> Option<NumberFormat> {
+    let n = NumberFormat {}
+    let i = at
+    while i < f.len && (f[i] == '-' || f[i] == '\'' || f[i] == '0') {
+        if f[i] == '-' { n.left = true }
+        if f[i] == '0' { n.zeros = true }
+        i += 1
+    }
+    while i < f.len && std.text.is_ascii_digit(f[i]) {
+        n.width = std.num.min(n.width * 10 + (f[i] - '0').to_u64(), WIDEST)
+        i += 1
+    }
+    if i < f.len && f[i] == '.' {
+        i += 1
+        let digits: u64 = 0
+        while i < f.len && std.text.is_ascii_digit(f[i]) {
+            digits = std.num.min(digits * 10 + (f[i] - '0').to_u64(), WIDEST)
+            i += 1
+        }
+        n.digits = .Some(digits)
+    }
+    if i + 1 >= f.len || !(f[i] == 'd' || f[i] == 'o' || f[i] == 'x' || f[i] == 'X') { return .None }
+    n.kind = f[i]
+    at = i + 1
+    .Some(n)
+}
+
+priv fn push_number(mut buf: std.bytes.Bytes, n: NumberFormat, value: u64) {
+    let base: u64 = if n.kind == 'd' { 10 } else if n.kind == 'o' { 8 } else { 16 }
+    let digits: Vec<u8> = []
+    let rest = value
+    while rest > 0 || (digits.len() == 0 && n.digits is .None) {
+        let d = (rest % base).to_u8()
+        digits.push(if d < 10 { '0' + d } else if n.kind == 'X' { 'A' + d - 10 } else { 'a' + d - 10 })
+        rest /= base
+    }
+    let least = n.digits ?? (if n.zeros && !n.left { n.width } else { 0 })
+    while digits.len() < least { digits.push('0') }
+    digits.reverse()
+    let pad = if n.width > digits.len() { n.width - digits.len() } else { 0 }
+    if !n.left { for _ in 0..pad { buf.push_byte(' ') } }
+    buf.push_bytes(digits.view_of())
+    if n.left { for _ in 0..pad { buf.push_byte(' ') } }
+}
+
+/// Reads `'C'` or `'\OOO'` after `%c`.
+priv fn quoted_char(f: [u8], mut at: u64) -> Option<u8> {
+    if at + 2 >= f.len || f[at] != '\'' { return .None }
+    let c = f[at + 1]
+    let i = at + 2
+    if c == '\'' { return .None }
+    if c == '\\' {
+        let n: u64 = 0
+        let from = i
+        while i < f.len && i < from + 3 && f[i] >= '0' && f[i] <= '7' {
+            n = n * 8 + (f[i] - '0').to_u64()
+            i += 1
+        }
+        if i == from { return .None }
+        c = (n & 255).to_u8()
+    }
+    if i >= f.len || f[i] != '\'' { return .None }
+    at = i + 1
+    .Some(c)
+}
+
+/// One side of the `=` in `%(A=B?T:E)`.
+priv fn Group.operand(g: Group, f: [u8], mut at: u64) -> Option<u64> {
+    if at >= f.len { return .None }
+    if !std.text.is_ascii_digit(f[at]) {
+        let v = g.value(f[at])
+        if v is .Some(_) { at += 1 }
+        return v
+    }
+    let n: u64 = 0
+    while at < f.len && std.text.is_ascii_digit(f[at]) {
+        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (f[at] - '0').to_u64())
+        at += 1
+    }
+    .Some(n)
+}
+
+/// Writes a group by the format from `at` up to `stop`, and gives where it stopped. Without `shown`,
+/// only finds the end.
+priv fn Group.push(g: Group, f: [u8], at: u64, stop: Option<u8>, shown: bool, mut out: Out) -> u64
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let i = at
+    while i < f.len {
+        let c = f[i]
+        if stop is .Some(s) { if c == s { return i } }
+        i += 1
+        if c != '%' || i == f.len {
+            if shown { out.buf.push_byte(c) }
+            continue
+        }
+        let next = i + 1
+        match f[i] {
+            '%' => {
+                i = next
+                if shown { out.buf.push_byte('%') }
+                continue
+            },
+            '(' => {
+                let x = g.operand(f, mut next)
+                if x is .Some(p) && next < f.len && f[next] == '=' {
+                    next += 1
+                    let y = g.operand(f, mut next)
+                    if y is .Some(q) && next < f.len && f[next] == '?' {
+                        i = g.push(f, next + 1, .Some(':'), shown && p == q, mut out)?
+                        if i < f.len { i = g.push(f, i + 1, .Some(')'), shown && p != q, mut out)? }
+                        if i < f.len { i += 1 }
+                        continue
+                    }
+                }
+            },
+            '<' => {
+                i = next
+                if shown { g.push_part(g.j.a, g.old, g.j.o.formats.old_line, mut out)? }
+                continue
+            },
+            '>' => {
+                i = next
+                if shown { g.push_part(g.j.b, g.new, g.j.o.formats.new_line, mut out)? }
+                continue
+            },
+            '=' => {
+                i = next
+                if shown { g.push_part(g.j.a, g.old, g.j.o.formats.same_line, mut out)? }
+                continue
+            },
+            'c' => if quoted_char(f, mut next) is .Some(found) {
+                i = next
+                if shown { out.buf.push_byte(found) }
+                continue
+            },
+            _ => {
+                next = i
+                if number_format(f, mut next) is .Some(n) && g.value(f[next]) is .Some(v) {
+                    i = next + 1
+                    if shown { push_number(mut out.buf, n, v) }
+                    continue
+                }
+            },
+        }
+        // Not a specification after all.
+        if shown { out.buf.push_byte('%') }
+    }
+    i
+}
+
+/// Writes lines, each by `format` if there is one.
+priv fn Group.push_part(g: Group, d: [u8], p: Part, format: Option<std.bytes.Bytes>, mut out: Out)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let .Some(f) = format else { return push_raw_lines(mut out, g.j.o, d[p.at..p.end], true)? }
+    let at = p.at
+    let number = p.line
+    while at < p.end {
+        let next = next_line(d, at, p.end)
+        number += 1
+        push_formatted(mut out, g.j.o, f.view_of(), d[at..next], number)
+        at = next
+        if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
+    }
+}
+
+priv fn push_formatted(mut out: Out, o: Options, f: [u8], line: [u8], number: u64) {
+    let none = Mark { lead: "", bare: "", again: false }
+    let ended = line[line.len - 1] == '\n'
+    let text = if ended { line[..line.len - 1] } else { line }
+    let i: u64 = 0
+    while i < f.len {
+        let c = f[i]
+        i += 1
+        if c == '%' && i < f.len {
+            let next = i + 1
+            match f[i] {
+                '%' => {
+                    i = next
+                    out.buf.push_byte('%')
+                    continue
+                },
+                'l' | 'L' => {
+                    push_text(mut out.buf, o.look, none, text)
+                    if f[i] == 'L' && ended { out.buf.push_byte('\n') }
+                    i = next
+                    continue
+                },
+                'c' => if quoted_char(f, mut next) is .Some(found) {
+                    i = next
+                    out.buf.push_byte(found)
+                    continue
+                },
+                _ => {
+                    next = i
+                    if number_format(f, mut next) is .Some(n) && f[next] == 'n' {
+                        i = next + 1
+                        push_number(mut out.buf, n, number)
+                        continue
+                    }
+                },
+            }
+        }
+        out.buf.push_byte(c)
+    }
+}
+
+priv fn given_or(format: Option<std.bytes.Bytes>, usual: str) -> std.bytes.Bytes { if format is .Some(f) { f.clone() } else { bytes_of(usual) } }
+
+/// Writes both files merged, every group of lines by its format.
+pub fn write_groups(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let given = j.o.formats
+    let one: Option<std.bytes.Bytes> = if given.changed_group is .Some(v) { .Some(v.clone()) } else { .None }
+    let old = if given.old_group is .None && one is .Some(v) { v.clone() } else { given_or(given.old_group, "%<") }
+    let new = if given.new_group is .None && one is .Some(v) { v.clone() } else { given_or(given.new_group, "%>") }
+    let same = given_or(given.same_group, "%=")
+    let changed = std.bytes.Bytes.new()
+    if one is .Some(v) { changed.push_bytes(v.view_of()) } else {
+        changed.push_bytes(old.view_of())
+        changed.push_bytes(new.view_of())
+    }
+    let (x, y): (Part, Part) = (Part { at: 0, end: 0, line: 0, count: 0 }, Part { at: 0, end: 0, line: 0, count: 0 })
+    let changes = j.changes()
+    loop {
+        let next = changes.next()
+        if next is .Some(c) && c.skip { continue }
+        let common = if next is .Some(c) {
+            Group {
+                j
+                old: Part { at: x.end, end: c.old.at, line: x.line + x.count, count: c.old_line - x.line - x.count }
+                new: Part { at: y.end, end: c.new.at, line: y.line + y.count, count: c.new_line - y.line - y.count }
+            }
+        } else {
+            Group {
+                j
+                old: Part { at: x.end, end: j.a.len, line: x.line + x.count, count: count_lines(j.a[x.end..]) }
+                new: Part { at: y.end, end: j.b.len, line: y.line + y.count, count: count_lines(j.b[y.end..]) }
+            }
+        }
+        if common.old.count > 0 || common.new.count > 0 { let _ = common.push(same.view_of(), 0, .None, true, mut out)? }
+        let .Some(c) = next else { return }
+        x = Part { at: c.old.at, end: c.old.at + c.old.bytes, line: c.old_line, count: c.old.count }
+        y = Part { at: c.new.at, end: c.new.at + c.new.bytes, line: c.new_line, count: c.new.count }
+        let f = if c.new.count == 0 { old.view_of() } else if c.old.count == 0 { new.view_of() } else { changed.view_of() }
+        let _ = Group { j, old: x, new: y }.push(f, 0, .None, true, mut out)?
+        if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
+    }
+}

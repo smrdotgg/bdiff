@@ -134,3 +134,21 @@ pub fn prev_line(d: [u8], at: u64, from: u64) -> u64
     from
 }
 
+
+/// The start of the line `count` lines after the one that starts at `at`, or the end of the text.
+pub fn skip_lines(d: [u8], at: u64, count: u64) -> u64
+    requires at <= d.len
+{
+    let i = at
+    let left = count
+    while left > 32 && i + 32 <= d.len {
+        left -= (std.simd.u8x32.load(d, i) == '\n').bitmask().popcount().to_u64()
+        i += 32
+    }
+    // `i` may be inside a line now, whose end is still to be counted.
+    while left > 0 && i < d.len {
+        i = next_line(d, i, d.len)
+        left -= 1
+    }
+    i
+}

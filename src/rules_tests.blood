@@ -1,0 +1,50 @@
+namespace bdiff
+
+/// Whether two texts are equal under a rule.
+priv fn alike(r: Rules, a: str, b: str) -> bool { plain_form(a, r).view_of().eq(plain_form(b, r)) }
+
+test "each white space rule ignores what it says and no more" {
+    let tabs = Rules { space: .Tabs }
+    assert alike(tabs, "\tx\n", "        x\n") && alike(tabs, "ab\tx\n", "ab      x\n") && !alike(tabs, "x \n", "x\n")
+    let end = Rules { space: .End }
+    assert alike(end, "x \t\r\n", "x\n") && alike(end, "x", "x \n") && !alike(end, " x\n", "x\n") && !alike(end, "a b\n", "a  b\n")
+    let amount = Rules { space: .Amount }
+    assert alike(amount, "a \t b \n", "a b\n") && !alike(amount, "ab\n", "a b\n") && !alike(amount, " a\n", "a\n")
+    let none = Rules { space: .None }
+    assert alike(none, " a b\t\n", "ab\n") && !alike(none, "a\nb\n", "ab\n")
+    let fold = Rules { fold: true }
+    assert alike(fold, "Ab1\n", "aB1\n") && !alike(fold, "ab \n", "ab\n") && !alike(fold, "a", "a\n")
+}
+
+test "the plain form keeps every line" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for space in [Space.Tabs, Space.End, Space.Amount, Space.None] {
+        for _ in 0..50u64 {
+            let text: Vec<u8> = []
+            for _ in 0..r.below(30) { text.push(match r.below(5) { 0 => '\n', 1 => ' ', 2 => '\t', 3 => 'A', _ => 'b' }) }
+            let made = plain_form(text, Rules { space, fold: true })
+            assert count_lines(made.view_of()) == count_lines(text)
+        }
+    }
+}
+
+test "only carriage returns before a newline are stripped" {
+    assert without_cr("a\r\nb\rc\r\n\r").view_of().eq("a\nb\rc\n\r")
+    assert without_cr("a\r\r\n").view_of().eq("a\r\n")
+    assert without_cr("a\nb\n").len() == 0
+}
+
+test "skipping lines counts them as stepping does" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..40u64 {
+        let text = noise(mut r, 400, r.below(2) == 0)
+        let at: u64 = 0
+        let n: u64 = 0
+        while at < text.len() {
+            assert skip_lines(text, 0, n) == at
+            at = next_line(text, at, text.len())
+            n += 1
+        }
+        assert skip_lines(text, 0, n) == text.len()
+    }
+}

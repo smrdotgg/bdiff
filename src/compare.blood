@@ -41,6 +41,57 @@ pub fn compare(a: [u8], b: [u8], how: Search) -> Script {
     script
 }
 
+/// `compare` for lines that may differ within `rules` and still be equal. Every change then names its
+/// place in both files.
+pub fn compare_loosely(a: [u8], b: [u8], how: Search, rules: Rules) -> Script {
+    let head = match_lines(a, 0, a.len, b, 0, b.len)
+    if head.bytes == a.len && head.bytes == b.len { return Script.new() }
+    let tail = match_tail(a, head.bytes, b, head.bytes)
+    let from = Place { x: head.bytes, y: head.bytes, unchanged: head.lines }
+    let a_end = a.len - tail
+    let b_end = b.len - tail
+    // Changes may slide over the lines of the horizon, so those take part.
+    for _ in 0..how.horizon {
+        if from.x == 0 && a_end == a.len && b_end == b.len { break }
+        if from.x > 0 {
+            from.x = prev_line(a, from.x, 0)
+            from.y = from.x
+            from.unchanged -= 1
+        }
+        if a_end < a.len { a_end = next_line(a, a_end, a.len) }
+        if b_end < b.len { b_end = next_line(b, b_end, b.len) }
+    }
+    let x = plain_form(a[from.x..a_end], rules)
+    let y = plain_form(b[from.y..b_end], rules)
+    let found = compare(x.view_of(), y.view_of(), Search { horizon: std.u64.MAX, ..how })
+    let script = Script.new()
+    let (i, j): (u64, u64) = (0, 0)
+    let done: u64 = 0
+    while i < found.old.len() || j < found.new.len() {
+        let unchanged = std.u64.MAX
+        if i < found.old.len() { unchanged = found.old[i].unchanged }
+        if j < found.new.len() { unchanged = std.num.min(unchanged, found.new[j].unchanged) }
+        from.x = skip_lines(a, from.x, unchanged - done)
+        from.y = skip_lines(b, from.y, unchanged - done)
+        done = unchanged
+        let (lost, gained): (u64, u64) = (0, 0)
+        if i < found.old.len() && found.old[i].unchanged == unchanged {
+            lost = found.old[i].count
+            i += 1
+        }
+        if j < found.new.len() && found.new[j].unchanged == unchanged {
+            gained = found.new[j].count
+            j += 1
+        }
+        let (x_end, y_end) = (skip_lines(a, from.x, lost), skip_lines(b, from.y, gained))
+        script.old.push(Run { unchanged: from.unchanged + unchanged, count: lost, at: from.x, bytes: x_end - from.x })
+        script.new.push(Run { unchanged: from.unchanged + unchanged, count: gained, at: from.y, bytes: y_end - from.y })
+        from.x = x_end
+        from.y = y_end
+    }
+    script
+}
+
 /// Settles the files piece by piece: straight over the bytes while they stay close, and through a
 /// window of hashed lines where they do not. Memory follows the size of the largest rewrite
 /// rather than the size of the files.

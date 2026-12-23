@@ -1,0 +1,120 @@
+namespace bdiff
+
+/// Which white space counts, from the strictest rule to the loosest. Of several rules the loosest one
+/// holds, as in GNU diff, where `-Z` makes `-E` do nothing.
+@derive(Copy, Eq, Show)
+pub enum Space { Exact, Tabs, End, Amount, None }
+
+/// What two lines may differ in and still be equal.
+@derive(Copy)
+pub struct Rules {
+    pub space: Space = .Exact
+    pub fold: bool = false
+    pub tabsize: u64 = 8
+    /// Whether a last line without a newline equals the same line with one.
+    pub any_end: bool = false
+}
+
+pub fn Rules.is_exact(r: Rules) -> bool { r.space is .Exact && !r.fold && !r.any_end }
+
+/// Whether white space at the end of a line counts.
+pub fn Rules.keeps_end(r: Rules) -> bool { r.space is .Exact || r.space is .Tabs }
+
+/// `d` with every line brought to one form, so that two lines are equal under `r` exactly when their
+/// forms are the same bytes. The lines stay the same in number.
+pub fn plain_form(d: [u8], r: Rules) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len + 1)
+    let from: u64 = 0
+    while from < d.len {
+        let next = next_line(d, from, d.len)
+        let ended = d[next - 1] == '\n'
+        let end = if ended { next - 1 } else { next }
+        if !r.keeps_end() { while end > from && is_space(d[end - 1]) { end -= 1 } }
+        let start = out.len()
+        match r.space {
+            .Exact | .End => out.push_bytes(d[from..end]),
+            .Tabs => push_expanded(mut out, d[from..end], r.tabsize),
+            .Amount => {
+                let gap = false
+                for c in d[from..end] {
+                    if is_space(c) {
+                        gap = true
+                        continue
+                    }
+                    if gap { out.push_byte(' ') }
+                    gap = false
+                    out.push_byte(c)
+                }
+            },
+            .None => for c in d[from..end] { if !is_space(c) { out.push_byte(c) } },
+        }
+        if r.fold {
+            let end = out.len()
+            let made = out.slice_mut(start, end)
+            for c in mut made { c = std.text.ascii_lower(c) }
+        }
+        if ended || r.any_end || !r.keeps_end() { out.push_byte('\n') }
+        from = next
+    }
+    out
+}
+
+/// Appends a line with its tabs as spaces. After a backspace or a carriage return columns no longer
+/// say where a tab leads, so from there on tabs only equal tabs.
+priv fn push_expanded(mut out: std.bytes.Bytes, line: [u8], tabsize: u64) {
+    let column: u64 = 0
+    let known = true
+    for c in line {
+        if c == '\t' && known {
+            let to = column + tabsize - column % tabsize
+            while column < to {
+                out.push_byte(' ')
+                column += 1
+            }
+            continue
+        }
+        if c == 8 || c == '\r' { known = false }
+        out.push_byte(c)
+        column += 1
+    }
+}
+
+/// `d` without the carriage returns right before its newlines, or nothing if it has no such.
+pub fn without_cr(d: [u8]) -> std.bytes.Bytes {
+    let made = std.bytes.Bytes.new()
+    let (kept, at): (u64, u64) = (0, 0)
+    while at < d.len {
+        let cr = d.find_byte(at, d.len, '\r')
+        if cr + 1 >= d.len { break }
+        at = cr + 1
+        if d[at] != '\n' { continue }
+        if kept == 0 { made.reserve(d.len) }
+        made.push_bytes(d[kept..cr])
+        kept = at
+    }
+    if kept > 0 { made.push_bytes(d[kept..]) }
+    made
+}
+
+/// Lines whose changes do not matter.
+pub struct Skips {
+    pub blank: bool = false
+    pub matching: Vec<Regex> = []
+}
+
+pub fn Skips.any(s: Skips) -> bool { s.blank || s.matching.len() > 0 }
+
+/// Whether all lines of `d` may be skipped. With `loose_end`, white space alone is blank too.
+pub fn Skips.cover(s: Skips, d: [u8], loose_end: bool, mut room: Room) -> bool {
+    let from: u64 = 0
+    while from < d.len {
+        let next = next_line(d, from, d.len)
+        let line = d[from..if d[next - 1] == '\n' { next - 1 } else { next }]
+        from = next
+        if s.blank && (line.len == 0 || (loose_end && !line.any({ c => !is_space(c) }))) { continue }
+        let found = false
+        for r in s.matching { if !found && r.finds(line, mut room) { found = true } }
+        if !found { return false }
+    }
+    true
+}

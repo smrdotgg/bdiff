@@ -5,6 +5,7 @@
 #
 # BDIFF_VERSION picks a release, such as v0.1.0 (default: the latest).
 # BDIFF_DIR picks the directory to install to (default: ~/.local/bin).
+# BDIFF_AS_DIFF=1 also puts it there under the name `diff`, for programs that call `diff`.
 set -eu
 
 main() {
@@ -28,6 +29,9 @@ main() {
         *) fail "there is no build for $system on $machine; see $repo#build-from-source" ;;
     esac
     archive=bdiff-$target.tar.gz
+    if [ "${BDIFF_AS_DIFF:-0}" = 1 ] && [ -e "$dir/diff" ] && [ "$(readlink "$dir/diff")" != bdiff ]; then
+        fail "$dir/diff exists and is another program; move it away or set BDIFF_DIR"
+    fi
 
     temp=$(mktemp -d)
     trap 'rm -rf "$temp"' EXIT
@@ -38,13 +42,21 @@ main() {
     [ -n "$want" ] && [ "${got%% *}" = "$want" ] || fail "$archive does not match its checksum"
 
     tar -xzf "$temp/$archive" -C "$temp" bdiff
-    version=$("$temp/bdiff" --version) || fail "this system cannot run the $target build, which needs glibc 2.34 or later on Linux; see $repo#build-from-source"
+    version=$("$temp/bdiff" --version | tail -n 1) && [ -n "$version" ] || fail "this system cannot run the $target build, which needs glibc 2.34 or later on Linux; see $repo#build-from-source"
     mkdir -p "$dir"
     # Moving within the directory replaces a running bdiff safely.
     cp "$temp/bdiff" "$dir/.bdiff.new"
     chmod 755 "$dir/.bdiff.new"
     mv -f "$dir/.bdiff.new" "$dir/bdiff"
     echo "Installed $version to $dir/bdiff"
+    if [ "${BDIFF_AS_DIFF:-0}" = 1 ]; then
+        ln -sf bdiff "$dir/diff"
+        echo "Linked $dir/diff to it; remove that link to undo this"
+        case $(command -v diff) in
+            "$dir/diff") ;;
+            *) echo "Another diff comes first in your PATH: put $dir before $(dirname "$(command -v diff || echo /usr/bin/diff)")" ;;
+        esac
+    fi
     case :$PATH: in
         *:"$dir":*) ;;
         *) echo "Add it to your PATH: export PATH=\"$dir:\$PATH\"" ;;

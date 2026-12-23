@@ -1,8 +1,8 @@
 # bdiff
 
-A fast `diff`, written in [Blood](https://blood-lang.org). It compares files and directory trees
-and prints the same unified and normal formats as GNU diff, so `patch`, editors and review tools
-read its output.
+A fast `diff`, written in [Blood](https://blood-lang.org), that can take the place of GNU diff. It has
+all of GNU diff's options and output formats, so scripts, `patch`, `sdiff`, `diff3`, editors and
+packaging tools work with it unchanged.
 
 ## Install
 
@@ -16,6 +16,17 @@ This checks the download against its checksum and puts `bdiff` in `~/.local/bin`
 to install somewhere else and `BDIFF_VERSION` to pick a release. You can also take an archive from
 the [releases page](https://github.com/smrdotgg/bdiff/releases) yourself. The Linux builds need
 glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9).
+
+### Use it as `diff`
+
+To have programs that call `diff` run bdiff, install it under that name too:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/bdiff/main/install.sh | BDIFF_AS_DIFF=1 sh
+```
+
+This adds a link `~/.local/bin/diff`, which works wherever that directory comes before `/usr/bin` in
+`PATH`. The system's own `diff` stays as it is. To undo it, run `rm ~/.local/bin/diff`.
 
 ## Benchmarks
 
@@ -84,13 +95,17 @@ patch -p1 < my.patch
 
 | Option | |
 |:--|:--|
-| `-u`, `-U N`, `--unified[=N]` | unified format with N lines of context (3) |
+| `-u`, `-c`, `-y`, `-e`, `-n`, `-D NAME` | unified, context, side-by-side, `ed`, RCS or merged `#ifdef` output |
+| `--line-format`, `--changed-group-format`, … | output of your own |
+| `-i`, `-b`, `-w`, `-Z`, `-E`, `-B`, `-I RE` | ignore case, white space, blank lines, lines that match |
 | `-r`, `-N`, `-a` | compare subdirectories, treat absent files as empty, treat all files as text |
+| `-x PATTERN`, `-X FILE`, `-S FILE` | leave out files, start in the middle |
 | `-q`, `-s` | only report which files differ, or which are the same |
-| `--label NAME`, `--color[=WHEN]` | name the files, color the output |
+| `-p`, `-F RE`, `--label NAME`, `--color[=WHEN]` | show the function, name the files, color the output |
 | `-d`, `--patience`, `--histogram` | choose another algorithm, as in git |
 
-`bdiff --help` lists the rest. The exit status is 0 for no differences, 1 for some and 2 for trouble.
+All options of GNU diff 3.10 work, also shortened (`--rec`), and `bdiff --help` lists them. The last
+two are bdiff's own. The exit status is 0 for no differences, 1 for some and 2 for trouble.
 
 ## How it works
 
@@ -111,22 +126,30 @@ patch -p1 < my.patch
 
 ## Compared with GNU diff
 
-[`tests/parity.py`](tests/parity.py) runs on every push on Linux and macOS. It checks that
+These tests run on every push:
 
-- 1,700 fixed cases (formats, options, missing newlines, binary files, odd names, links, special
-  files, errors) give the same bytes and exit status as GNU diff 3.10 (names that GNU diff quotes
-  differently on other processors are checked on x86-64 only);
-- thousands of random edits, with every algorithm, rebuild the new file byte for byte through GNU
-  `patch`;
-- `--minimal` never writes a longer diff than `diff --minimal`.
+- [`tests/options.py`](tests/options.py) gives bdiff and GNU diff 3.10 the same files and options, 2,600
+  fixed command lines and thousands of random ones. Output, error messages and exit status must be the
+  same byte for byte. The files are made so that only one shortest diff exists.
+- [`tests/workflows.py`](tests/workflows.py) runs programs that call `diff`, once with each: `patch`, `ed`,
+  `sdiff`, `diff3`, `git difftool` and `git mergetool`, `vim -d`, `dpkg-source`, `quilt`, `colordiff`, RCS,
+  `diffstat`, Emacs, patchutils and shell idioms. Their output and the files they leave must be the same.
+- [`tests/parity.py`](tests/parity.py) covers odd names, links, special files, unreadable files and
+  binary files, and rebuilds files from thousands of random edits through GNU `patch`. `--minimal` must
+  never write a longer diff than `diff --minimal`.
 
 What differs:
 
-- When several diffs of the same files are equally good, bdiff may pick another one than GNU diff.
-- Options that ignore case or white space, exclude files, or write context, side-by-side, `ed` or
-  RCS output are not there yet. bdiff says so and exits with status 2.
-- Directory entries are sorted by byte value, whatever the locale, as GNU diff does with `LC_ALL=C`.
+- **Which lines of a change are kept.** Often several diffs of the same files are equally good, and
+  bdiff may pick another one than GNU diff. Between Linux 6.6 and 6.7, 92.5% of the 1,369 changed files
+  give the same bytes, and in all, bdiff's diff has 0.2% fewer changed lines. Every one of them applies
+  with `patch`, but a test that stores the exact output of GNU diff may need its file updated.
+- `diff --version` and `--help` print their own text. The first line of the version still names GNU
+  diffutils and ends in 3.10, for scripts that look there.
+- Messages are in English and directory entries are sorted by byte value, whatever the locale. GNU
+  diff does that with `LC_ALL=C`. Characters are read as UTF-8 or, in other locales, as bytes.
 - A large file must not shrink while bdiff reads it, because it is mapped.
+- `cmp`, `diff3` and `sdiff` are programs of their own and not part of bdiff.
 
 ## Build from source
 
@@ -136,7 +159,9 @@ and, on Linux, lld.
 ```sh
 blood build -o build/bdiff
 blood test
-python3 tests/parity.py   # needs GNU diff 3.10 and GNU patch
+python3 tests/options.py    # these three need GNU diff 3.10 and GNU patch
+python3 tests/workflows.py
+python3 tests/parity.py
 ```
 
 ## License

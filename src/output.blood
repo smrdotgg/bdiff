@@ -10,18 +10,25 @@ pub struct Out {
     pub errors: std.bytes.Bytes
     pub color: bool
     pub held: bool
+    /// Text waits for the end, after every page that `pr` wrote.
+    pub paged: bool = false
+    /// Whether standard input was read. It cannot be read again.
+    pub stdin_spent: bool = false
+    /// The name this program was called by, which goes before every complaint.
+    pub name: str
 }
 
-pub fn Out.new(color: bool) -> Out {
-    Out { buf: std.bytes.Bytes.with_capacity(OUT_LIMIT + 4096), errors: std.bytes.Bytes.new(), color, held: false }
+pub fn Out.new(color: bool, name: str) -> Out {
+    Out { buf: std.bytes.Bytes.with_capacity(OUT_LIMIT + 4096), errors: std.bytes.Bytes.new(), color, held: false, name: name.clone() }
 }
 
-pub fn Out.holding(color: bool) -> Out {
-    Out { buf: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), color, held: true }
+/// An output that writes what `like` would, later.
+pub fn Out.holding(like: Out) -> Out {
+    Out { buf: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), color: like.color, held: true, name: like.name.clone() }
 }
 
 pub fn Out.flush(mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if out.buf.len() > 0 && !out.held {
+    if out.buf.len() > 0 && !out.held && !out.paged {
         std.sys.Stdio.write_out(out.buf.view_of())?
         out.buf.clear()
     }
@@ -29,11 +36,32 @@ pub fn Out.flush(mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError }
 
 /// Reports trouble on standard error.
 pub fn Out.complain(mut out: Out, message: str) needs { std.sys.Stdio } {
-    if out.held { out.errors.push_str("bdiff: $message\n") } else { std.sys.Stdio.eprintln("bdiff: $message") }
+    let line = "${out.name}: $message"
+    if out.held {
+        out.errors.push_str(line)
+        out.errors.push_byte('\n')
+    } else {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+/// Writes everything that is left.
+pub fn Out.finish(mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out.paged = false
+    out.flush()?
+}
+
+/// What GNU diff calls the place of an error.
+pub fn place_of(e: std.sys.IoError) -> str {
+    match e.path {
+        "<stdin>" => "-",
+        "<stdout>" => "standard output",
+        _ => e.path.clone(),
+    }
 }
 
 pub fn Out.complain_io(mut out: Out, e: std.sys.IoError) needs { std.sys.Stdio } {
-    out.complain("${e.path}: ${e.kind.message()}")
+    out.complain("${place_of(e)}: ${e.kind.message()}")
 }
 
 /// Writes what `from` held.
@@ -43,11 +71,14 @@ pub fn Out.take(mut out: Out, from: Out) needs { std.sys.Stdio } fails { std.sys
     if out.buf.len() >= OUT_LIMIT { out.flush()? }
 }
 
-priv const RED: str = "\u{1b}[31m"
-priv const GREEN: str = "\u{1b}[32m"
-priv const CYAN: str = "\u{1b}[36m"
-priv const BOLD: str = "\u{1b}[1m"
-priv const PLAIN: str = "\u{1b}[0m"
+/// The escape sequences around each part of a colored diff.
+pub struct Colors {
+    pub title: str = "\u{1b}[1m"
+    pub place: str = "\u{1b}[36m"
+    pub deleted: str = "\u{1b}[31m"
+    pub added: str = "\u{1b}[32m"
+    pub plain: str = "\u{1b}[0m"
+}
 
 /// Appends a file name the way GNU diff writes one on x86-64: as a C string when it holds a space,
 /// a quote, a control character or a byte outside ASCII.
@@ -139,16 +170,96 @@ priv fn push_block(mut buf: std.bytes.Bytes, d: [u8], mark: [u8]) -> u64 {
     done_at
 }
 
+/// A copy of `d` to keep.
+pub fn bytes_of(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(d.len)
+    b.push_bytes(d)
+    b
+}
+
+/// How the text of a line is written.
+@derive(Copy)
+pub struct Look {
+    pub expand_tabs: bool = false
+    /// Whether a tab separates the text from the mark before it.
+    pub initial_tab: bool = false
+    /// Whether an empty line gets no space after its mark.
+    pub bare_blank: bool = false
+    pub tabsize: u64 = 8
+}
+
+/// What stands before each line of a kind.
+pub struct Mark {
+    pub lead: str
+    /// The same before an empty line, where trailing blanks may be left out.
+    pub bare: str
+    /// Whether a carriage return, which overwrites the mark, is followed by it again.
+    pub again: bool
+}
+
+/// The mark `sign`, with a space after it in the formats that have one.
+pub fn Look.mark(k: Look, sign: str, spaced: bool) -> Mark {
+    if k.initial_tab { return Mark { lead: "$sign\t", bare: if k.bare_blank { sign.clone() } else { "$sign\t" }, again: spaced } }
+    let lead = if spaced { "$sign " } else { sign.clone() }
+    Mark { bare: if k.bare_blank { sign.clone() } else { lead.clone() }, lead, again: spaced }
+}
+
+/// The mark of an unchanged line in the unified format: a space or a tab.
+pub fn Look.blank_mark(k: Look) -> Mark {
+    let lead = if k.initial_tab { "\t" } else { " " }
+    Mark { bare: if k.bare_blank { "" } else { lead.clone() }, lead, again: false }
+}
+
+/// Appends the text of a line, without its newline, after `mark`.
+pub fn push_text(mut buf: std.bytes.Bytes, k: Look, mark: Mark, line: [u8]) {
+    if line.len == 0 {
+        buf.push_str(mark.bare)
+        return
+    }
+    buf.push_str(mark.lead)
+    if !k.expand_tabs {
+        buf.push_bytes(line)
+        return
+    }
+    let column: u64 = 0
+    for i in 0..line.len {
+        let c = line[i]
+        match c {
+            '\t' => {
+                let to = column + k.tabsize - column % k.tabsize
+                while column < to {
+                    buf.push_byte(' ')
+                    column += 1
+                }
+            },
+            '\r' => {
+                buf.push_byte(c)
+                if mark.again && i + 1 < line.len { buf.push_str(mark.lead) }
+                column = 0
+            },
+            8 => if column > 0 {
+                column -= 1
+                buf.push_byte(c)
+            },
+            _ => {
+                if c >= ' ' && c < 127 { column += 1 }
+                buf.push_byte(c)
+            },
+        }
+    }
+}
+
 /// Writes the lines of `d[from..from + bytes]`, each after `mark`.
-priv fn push_lines(mut out: Out, d: [u8], from: u64, bytes: u64, mark: str, color: str)
+pub fn push_lines(mut out: Out, o: Options, d: [u8], from: u64, bytes: u64, mark: Mark, color: str)
     needs { std.sys.Stdio } fails { std.sys.IoError }
 {
     let at = from
     let end = from + bytes
     let paint = out.color && color.len() > 0
+    let whole = !paint && !o.look.expand_tabs && !o.look.bare_blank && mark.lead.len() > 0
     while at < end {
-        if end - at >= BLOCK_FROM && !paint {
-            let took = push_block(mut out.buf, d[at..end], mark)
+        if end - at >= BLOCK_FROM && whole {
+            let took = push_block(mut out.buf, d[at..end], mark.lead)
             if took > 0 {
                 at += took
                 if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
@@ -157,158 +268,24 @@ priv fn push_lines(mut out: Out, d: [u8], from: u64, bytes: u64, mark: str, colo
         }
         let next = next_line(d, at, end)
         let ended = d[next - 1] == '\n'
-        if paint { out.buf.push_str(color) }
-        out.buf.push_str(mark)
-        if paint {
-            out.buf.push_bytes(d[at..if ended { next - 1 } else { next }])
-            out.buf.push_str(PLAIN)
-            if ended { out.buf.push_byte('\n') }
-        } else {
+        if whole && ended && next - at > 1 {
+            out.buf.push_str(mark.lead)
             out.buf.push_bytes(d[at..next])
+            at = next
+            if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
+            continue
         }
-        if !ended { out.buf.push_str("\n\\ No newline at end of file\n") }
+        if paint { out.buf.push_str(color) }
+        push_text(mut out.buf, o.look, mark, d[at..if ended { next - 1 } else { next }])
+        if paint { out.buf.push_str(o.colors.plain) }
+        out.buf.push_str(if ended { "\n" } else { "\n\\ No newline at end of file\n" })
         at = next
         if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
     }
 }
 
-/// One change: what the old file loses and the new file gains at the same place. A side without
-/// lines keeps its position with a count of zero.
-@derive(Copy)
-priv struct Change {
-    old: Run
-    new: Run
-    /// Lines before the change in each file.
-    old_line: u64
-    new_line: u64
-}
-
-/// Walks a script change by change.
-priv struct Changes {
-    script: view Script
-    i: u64 = 0
-    j: u64 = 0
-    /// Bytes and lines the changes so far removed from the old file and added to the new one.
-    old_bytes: u64 = 0
-    new_bytes: u64 = 0
-    old_lines: u64 = 0
-    new_lines: u64 = 0
-}
-
-/// The change at the cursor. Both files hold the same bytes between changes, so the position in one
-/// gives the position in the other.
-priv fn Changes.next(mut c: Changes) -> Option<Change> {
-    let old = c.script.old.view_of()
-    let new = c.script.new.view_of()
-    let has_old = c.i < old.len
-    let has_new = c.j < new.len
-    if !has_old && !has_new { return .None }
-    let use_old = has_old && (!has_new || old[c.i].unchanged <= new[c.j].unchanged)
-    let use_new = has_new && (!has_old || new[c.j].unchanged <= old[c.i].unchanged)
-    let r = if use_old { old[c.i] } else {
-        let n = new[c.j]
-        Run { unchanged: n.unchanged, count: 0, at: n.at - c.new_bytes + c.old_bytes, bytes: 0 }
-    }
-    let s = if use_new { new[c.j] } else {
-        Run { unchanged: r.unchanged, count: 0, at: r.at - c.old_bytes + c.new_bytes, bytes: 0 }
-    }
-    if use_old { c.i += 1 }
-    if use_new { c.j += 1 }
-    c.old_bytes += r.bytes
-    c.new_bytes += s.bytes
-    let found = Change { old: r, new: s, old_line: r.unchanged + c.old_lines, new_line: r.unchanged + c.new_lines }
-    c.old_lines += r.count
-    c.new_lines += s.count
-    .Some(found)
-}
-
-/// `first,last` in the normal format, or the line before an empty range.
-priv fn push_normal_range(mut buf: std.bytes.Bytes, line: u64, count: u64) {
-    if count == 0 {
-        buf.push_u64(line)
-        return
-    }
-    buf.push_u64(line + 1)
-    if count > 1 {
-        buf.push_byte(',')
-        buf.push_u64(line + count)
-    }
-}
-
-pub fn write_normal(a: [u8], b: [u8], s: Script, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let changes = Changes { script: s }
-    while changes.next() is .Some(c) {
-        if out.color { out.buf.push_str(CYAN) }
-        push_normal_range(mut out.buf, c.old_line, c.old.count)
-        out.buf.push_byte(if c.old.count == 0 { 'a' } else if c.new.count == 0 { 'd' } else { 'c' })
-        push_normal_range(mut out.buf, c.new_line, c.new.count)
-        if out.color { out.buf.push_str(PLAIN) }
-        out.buf.push_byte('\n')
-        push_lines(mut out, a, c.old.at, c.old.bytes, "< ", RED)?
-        if c.old.count > 0 && c.new.count > 0 { out.buf.push_str("---\n") }
-        push_lines(mut out, b, c.new.at, c.new.bytes, "> ", GREEN)?
-    }
-}
-
-/// `first,count` in the unified format. The count is left out when it is one.
-priv fn push_unified_range(mut buf: std.bytes.Bytes, first: u64, count: u64) {
-    buf.push_u64(if count == 0 { first } else { first + 1 })
-    if count != 1 {
-        buf.push_byte(',')
-        buf.push_u64(count)
-    }
-}
-
-pub fn write_unified(a: [u8], b: [u8], s: Script, context: u64, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let changes = Changes { script: s }
-    let hunk: Vec<Change> = []
-    let ahead = changes.next()
-    while ahead is .Some(first) {
-        hunk.clear()
-        hunk.push(first)
-        let last = first
-        loop {
-            ahead = changes.next()
-            let .Some(c) = ahead else { break }
-            if c.old.unchanged - last.old.unchanged > std.num.min(context, std.u64.MAX / 2) * 2 { break }
-            hunk.push(c)
-            last = c
-        }
-        let from = first.old.at
-        let before: u64 = 0
-        while before < context && from > 0 {
-            from = prev_line(a, from, 0)
-            before += 1
-        }
-        let to = last.old.at + last.old.bytes
-        let after: u64 = 0
-        while after < context && to < a.len {
-            to = next_line(a, to, a.len)
-            after += 1
-        }
-        let old_lines = last.old_line + last.old.count + after - (first.old_line - before)
-        let new_lines = last.new_line + last.new.count + after - (first.new_line - before)
-        if out.color { out.buf.push_str(CYAN) }
-        out.buf.push_str("@@ -")
-        push_unified_range(mut out.buf, first.old_line - before, old_lines)
-        out.buf.push_str(" +")
-        push_unified_range(mut out.buf, first.new_line - before, new_lines)
-        out.buf.push_str(" @@")
-        if out.color { out.buf.push_str(PLAIN) }
-        out.buf.push_byte('\n')
-        let at = from
-        for c in hunk {
-            push_lines(mut out, a, at, c.old.at - at, " ", "")?
-            push_lines(mut out, a, c.old.at, c.old.bytes, "-", RED)?
-            push_lines(mut out, b, c.new.at, c.new.bytes, "+", GREEN)?
-            at = c.old.at + c.old.bytes
-        }
-        push_lines(mut out, a, at, to - at, " ", "")?
-    }
-}
-
 /// Appends `2026-12-23 09:41:05.123456789 +0000` in the local time zone.
-priv fn push_time(mut buf: std.bytes.Bytes, t: std.time.Timestamp) needs { std.sys.Clock } {
+pub fn push_time(mut buf: std.bytes.Bytes, t: std.time.Timestamp) needs { std.sys.Clock } {
     let offset = std.sys.Clock.zone_offset(t) ?? 0
     let when = std.time.at_offset(t, offset)
     push_padded(mut buf, when.date.year.to_u64(), 4)
@@ -336,4 +313,25 @@ priv fn push_padded(mut buf: std.bytes.Bytes, n: u64, width: u64) {
         least *= 10
     }
     buf.push_u64(n)
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Appends `Wed Dec 23 09:41:05 2026` in the local time zone, the way of the C locale.
+pub fn push_old_time(mut buf: std.bytes.Bytes, t: std.time.Timestamp) needs { std.sys.Clock } {
+    let when = std.time.at_offset(t, std.sys.Clock.zone_offset(t) ?? 0)
+    buf.push_str(std.time.weekday_short(std.time.weekday(when.date)))
+    buf.push_byte(' ')
+    buf.push_str(MONTHS[when.date.month.to_u64() - 1])
+    buf.push_byte(' ')
+    if when.date.day < 10 { buf.push_byte(' ') }
+    buf.push_u64(when.date.day.to_u64())
+    buf.push_byte(' ')
+    push_padded(mut buf, when.time.hour.to_u64(), 2)
+    buf.push_byte(':')
+    push_padded(mut buf, when.time.minute.to_u64(), 2)
+    buf.push_byte(':')
+    push_padded(mut buf, when.time.second.to_u64(), 2)
+    buf.push_byte(' ')
+    buf.push_u64(when.date.year.to_u64())
 }

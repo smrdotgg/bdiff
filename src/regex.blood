@@ -1,0 +1,407 @@
+namespace bdiff
+
+/// Basic regular expressions as `grep` and GNU diff read them, for `-I` and `-F`. Only whether a line
+/// holds a match matters, not where it is, so a search never visits the same step twice at one place,
+/// and its time stays proportional to pattern times line. Only back references give that up.
+pub struct Regex {
+    steps: Vec<Step>
+    sets: Vec<CharSet>
+    groups: u64
+    loops: u64
+    refers_back: bool
+    utf8: bool
+    /// Whether a match can only start where the line does.
+    anchored: bool
+}
+
+/// Why a pattern makes no sense, in the C library's words.
+pub struct BadPattern { pub why: str }
+
+@derive(Copy, Eq)
+priv enum Spot { LineStart, LineEnd, WordStart, WordEnd, WordEdge, NotWordEdge }
+
+@derive(Copy)
+priv enum Step {
+    Char { c: u32 }
+    Any
+    Set { index: u64 }
+    Word { inside: bool }
+    Space { inside: bool }
+    At { spot: Spot }
+    Fork { first: u64, second: u64 }
+    Jump { to: u64 }
+    Open { group: u64 }
+    Close { group: u64 }
+    Again { group: u64 }
+    /// Both ends of a loop's body, which must not match nothing for ever.
+    Enter { index: u64 }
+    Leave { index: u64 }
+    Found
+}
+
+priv enum Term {
+    Nothing
+    One { step: Step }
+    Group { inside: u64, index: u64 }
+    Repeat { inside: u64, least: u64, most: Option<u64> }
+    Pair { first: u64, second: u64 }
+    Either { first: u64, second: u64 }
+}
+
+priv const MOST_REPEATS: u64 = 32_767
+priv const MOST_STEPS: u64 = 1_000_000
+
+priv struct Parser {
+    p: view [u8]
+    at: u64
+    utf8: bool
+    terms: Vec<Term>
+    sets: Vec<CharSet>
+    /// Whether each group is closed already.
+    closed: Vec<bool>
+    refers_back: bool
+}
+
+priv fn Parser.add(mut s: Parser, move n: Term) -> u64 {
+    s.terms.push(move n)
+    s.terms.len() - 1
+}
+
+priv fn Parser.sees(s: Parser, text: str) -> bool { std.bytes.starts_with(s.p[s.at..], text) }
+
+/// Whether an alternative ends here.
+priv fn Parser.at_end(s: Parser) -> bool { s.at == s.p.len || s.p[s.at] == '\n' || s.sees("\\|") || s.sees("\\)") }
+
+priv fn Parser.either(mut s: Parser, depth: u64) -> u64 fails { BadPattern } {
+    let left = s.branch(depth)?
+    while s.at < s.p.len {
+        if s.p[s.at] == '\n' { s.at += 1 } else if s.sees("\\|") { s.at += 2 } else { break }
+        let right = s.branch(depth)?
+        left = s.add(Term.Either { first: left, second: right })
+    }
+    left
+}
+
+priv fn Parser.branch(mut s: Parser, depth: u64) -> u64 fails { BadPattern } {
+    let all: Option<u64> = .None
+    // A `*` with nothing before it, and a `^` anywhere else, stand for themselves.
+    let start = true
+    while !s.at_end() {
+        let c = s.p[s.at]
+        let anchor = false
+        let atom: u64 = 0
+        if c == '^' && start {
+            s.at += 1
+            atom = s.add(Term.One { step: Step.At { spot: .LineStart } })
+            anchor = true
+        } else {
+            atom = s.atom(start, depth)?
+        }
+        if !anchor {
+            while s.repeat(mut atom)? {}
+        }
+        start = anchor
+        all = .Some(if all is .Some(before) { s.add(Term.Pair { first: before, second: atom }) } else { atom })
+    }
+    if s.sees("\\)") && depth == 0 { fail BadPattern { why: "Unmatched ) or \\)" } }
+    all ?? s.add(Term.Nothing)
+}
+
+/// Wraps `atom` in the repetition that follows it, if there is one.
+priv fn Parser.repeat(mut s: Parser, mut atom: u64) -> bool fails { BadPattern } {
+    let least: u64 = 0
+    let most: Option<u64> = .None
+    if s.at < s.p.len && s.p[s.at] == '*' {
+        s.at += 1
+    } else if s.sees("\\+") {
+        s.at += 2
+        least = 1
+    } else if s.sees("\\?") {
+        s.at += 2
+        most = .Some(1)
+    } else if s.sees("\\{") {
+        s.at += 2
+        let low = s.number()?
+        least = low ?? 0
+        most = low
+        if s.at < s.p.len && s.p[s.at] == ',' {
+            s.at += 1
+            most = s.number()?
+        } else if low is .None {
+            fail BadPattern { why: if s.at == s.p.len { "Unmatched \\{" } else { "Invalid content of \\{\\}" } }
+        }
+        if s.at == s.p.len { fail BadPattern { why: "Unmatched \\{" } }
+        if !s.sees("\\}") || (most is .Some(m) && m < least) { fail BadPattern { why: "Invalid content of \\{\\}" } }
+        s.at += 2
+    } else {
+        return false
+    }
+    atom = s.add(Term.Repeat { inside: atom, least, most })
+    true
+}
+
+priv fn Parser.number(mut s: Parser) -> Option<u64> fails { BadPattern } {
+    let n: Option<u64> = .None
+    while s.at < s.p.len && std.text.is_ascii_digit(s.p[s.at]) {
+        let more = (n ?? 0) * 10 + (s.p[s.at] - '0').to_u64()
+        if more > MOST_REPEATS { fail BadPattern { why: "Regular expression too big" } }
+        n = .Some(more)
+        s.at += 1
+    }
+    n
+}
+
+priv fn Parser.atom(mut s: Parser, start: bool, depth: u64) -> u64 fails { BadPattern } {
+    let c = s.p[s.at]
+    if c == '.' {
+        s.at += 1
+        return s.add(Term.One { step: Step.Any })
+    }
+    if c == '[' {
+        s.at += 1
+        if s.at == s.p.len { fail BadPattern { why: "Invalid regular expression" } }
+        let set = parse_set(s.p, mut s.at, s.utf8, false)?
+        s.sets.push(move set)
+        return s.add(Term.One { step: Step.Set { index: s.sets.len() - 1 } })
+    }
+    if c == '$' {
+        s.at += 1
+        return s.add(Term.One { step: if s.at_end() { Step.At { spot: .LineEnd } } else { Step.Char { c: '$' } } })
+    }
+    if c != '\\' { return s.literal() }
+    s.at += 1
+    if s.at == s.p.len { fail BadPattern { why: "Trailing backslash" } }
+    let d = s.p[s.at]
+    if d == '(' {
+        s.at += 1
+        s.closed.push(false)
+        let index = s.closed.len() - 1
+        let inside = s.either(depth + 1)?
+        if !s.sees("\\)") { fail BadPattern { why: "Unmatched ( or \\(" } }
+        s.at += 2
+        s.closed[index] = true
+        return s.add(Term.Group { inside, index })
+    }
+    if d >= '1' && d <= '9' {
+        let index = (d - '1').to_u64()
+        if index >= s.closed.len() || !s.closed[index] { fail BadPattern { why: "Invalid back reference" } }
+        s.at += 1
+        s.refers_back = true
+        return s.add(Term.One { step: Step.Again { group: index } })
+    }
+    let _ = start
+    let step: Option<Step> = match d {
+        '<' => .Some(Step.At { spot: .WordStart }),
+        '>' => .Some(Step.At { spot: .WordEnd }),
+        'b' => .Some(Step.At { spot: .WordEdge }),
+        'B' => .Some(Step.At { spot: .NotWordEdge }),
+        '`' => .Some(Step.At { spot: .LineStart }),
+        '\'' => .Some(Step.At { spot: .LineEnd }),
+        'w' => .Some(Step.Word { inside: true }),
+        'W' => .Some(Step.Word { inside: false }),
+        's' => .Some(Step.Space { inside: true }),
+        'S' => .Some(Step.Space { inside: false }),
+        _ => .None,
+    }
+    let .Some(found) = step else { return s.literal() }
+    s.at += 1
+    s.add(Term.One { step: found })
+}
+
+priv fn Parser.literal(mut s: Parser) -> u64 {
+    let (c, len) = char_at(s.p, s.at, s.utf8)
+    s.at += len
+    s.add(Term.One { step: Step.Char { c } })
+}
+
+/// Reads a pattern. `utf8` says whether characters are UTF-8 or single bytes.
+pub fn Regex.parse(pattern: [u8], utf8: bool) -> Regex fails { BadPattern } {
+    let s = Parser { p: pattern, at: 0, utf8, terms: [], sets: [], closed: [], refers_back: false }
+    let root = s.either(0)?
+    let r = Regex { steps: [], sets: std.mem.replace(mut s.sets, []), groups: s.closed.len(), loops: 0, refers_back: s.refers_back, utf8, anchored: false }
+    emit(s.terms, root, mut r)?
+    r.steps.push(Step.Found)
+    r.anchored = r.steps[0] is .At { spot: .LineStart }
+    r
+}
+
+priv fn emit(terms: Vec<Term>, at: u64, mut r: Regex) fails { BadPattern } {
+    if r.steps.len() > MOST_STEPS { fail BadPattern { why: "Regular expression too big" } }
+    match terms[at] {
+        Term.Nothing => {},
+        Term.One { step } => r.steps.push(step),
+        Term.Group { inside, index } => {
+            r.steps.push(Step.Open { group: index })
+            emit(terms, inside, mut r)?
+            r.steps.push(Step.Close { group: index })
+        },
+        Term.Pair { first, second } => {
+            emit(terms, first, mut r)?
+            emit(terms, second, mut r)?
+        },
+        Term.Either { first, second } => {
+            let fork = r.steps.len()
+            r.steps.push(Step.Found)
+            emit(terms, first, mut r)?
+            let jump = r.steps.len()
+            r.steps.push(Step.Found)
+            r.steps[fork] = Step.Fork { first: fork + 1, second: jump + 1 }
+            emit(terms, second, mut r)?
+            r.steps[jump] = Step.Jump { to: r.steps.len() }
+        },
+        Term.Repeat { inside, least, most } => {
+            for _ in 0..least { emit(terms, inside, mut r)? }
+            let .Some(limit) = most else {
+                let fork = r.steps.len()
+                let index = r.loops
+                r.loops += 1
+                r.steps.push(Step.Found)
+                r.steps.push(Step.Enter { index })
+                emit(terms, inside, mut r)?
+                r.steps.push(Step.Leave { index })
+                r.steps.push(Step.Jump { to: fork })
+                r.steps[fork] = Step.Fork { first: fork + 1, second: r.steps.len() }
+                return
+            }
+            let forks: Vec<u64> = []
+            for _ in least..limit {
+                forks.push(r.steps.len())
+                r.steps.push(Step.Found)
+                emit(terms, inside, mut r)?
+            }
+            for f in forks { r.steps[f] = Step.Fork { first: f + 1, second: r.steps.len() } }
+        },
+    }
+}
+
+/// What a search still has to try, or to put back before it tries the next thing.
+@derive(Copy)
+priv enum Todo {
+    Try { step: u64, at: u64 }
+    Restore { slot: u64, value: u64 }
+}
+
+/// Room for searches, kept from one line to the next.
+pub struct Room {
+    seen: Vec<u64>
+    todo: Vec<Todo>
+    /// Where each group starts and ends, and where each loop was entered last.
+    slots: Vec<u64>
+}
+
+pub fn Room.new() -> Room { Room { seen: [], todo: [], slots: [] } }
+
+priv const UNSET: u64 = std.u64.MAX
+
+/// Whether `line`, without its newline, holds a match.
+pub fn Regex.finds(r: Regex, line: [u8], mut room: Room) -> bool {
+    let places = line.len + 1
+    room.seen.clear()
+    room.slots.clear()
+    if r.refers_back {
+        for _ in 0..r.groups * 2 + r.loops { room.slots.push(UNSET) }
+    } else {
+        for _ in 0..(r.steps.len() * places + 63) / 64 { room.seen.push(0) }
+    }
+    let from: u64 = 0
+    loop {
+        if r.matches_at(line, from, mut room) { return true }
+        if r.anchored || from >= line.len { return false }
+        from += char_at(line, from, r.utf8).1
+    }
+}
+
+priv fn put(mut room: Room, slot: u64, value: u64) {
+    room.todo.push(Todo.Restore { slot, value: room.slots[slot] })
+    room.slots[slot] = value
+}
+
+priv fn Regex.matches_at(r: Regex, line: [u8], from: u64, mut room: Room) -> bool {
+    room.todo.clear()
+    room.todo.push(Todo.Try { step: 0, at: from })
+    loop {
+        let .Ok(next) = try room.todo.pop() else { return false }
+        let step: u64 = 0
+        let at: u64 = 0
+        match next {
+            Todo.Try { step: s, at: p } => {
+                step = s
+                at = p
+            },
+            Todo.Restore { slot, value } => {
+                room.slots[slot] = value
+                continue
+            },
+        }
+        // Follows one path until it fails.
+        loop {
+            if !r.refers_back {
+                let bit = step * (line.len + 1) + at
+                let mask = 1u64 << (bit % 64)
+                if room.seen[bit / 64] & mask != 0 { break }
+                room.seen[bit / 64] |= mask
+            }
+            let taken: u64 = 0
+            let fits = true
+            match r.steps[step] {
+                Step.Found => return true,
+                Step.Jump { to } => {
+                    step = to
+                    continue
+                },
+                Step.Fork { first, second } => {
+                    room.todo.push(Todo.Try { step: second, at })
+                    step = first
+                    continue
+                },
+                Step.At { spot } => fits = is_at(line, at, spot, r.utf8),
+                Step.Open { group } => if r.refers_back { put(mut room, group * 2, at) },
+                Step.Close { group } => if r.refers_back { put(mut room, group * 2 + 1, at) },
+                Step.Enter { index } => if r.refers_back { put(mut room, r.groups * 2 + index, at) },
+                Step.Leave { index } => if r.refers_back { fits = room.slots[r.groups * 2 + index] != at },
+                Step.Again { group } => {
+                    let (a, b) = (room.slots[group * 2], room.slots[group * 2 + 1])
+                    fits = a != UNSET && b != UNSET && a <= b && std.bytes.starts_with(line[at..], line[a..b])
+                    if fits { taken = b - a }
+                },
+                Step.Char { .. } | Step.Any | Step.Set { .. } | Step.Word { .. } | Step.Space { .. } => {
+                    if at == line.len {
+                        fits = false
+                    } else {
+                        let (c, len) = char_at(line, at, r.utf8)
+                        taken = len
+                        fits = match r.steps[step] {
+                            Step.Char { c: want } => c == want,
+                            Step.Any => c < NOT_A_CHAR,
+                            Step.Set { index } => c < NOT_A_CHAR && r.sets[index].has(c),
+                            Step.Word { inside } => c < NOT_A_CHAR && is_word(c, r.utf8) == inside,
+                            Step.Space { inside } => c < NOT_A_CHAR && in_class(.Space, c, r.utf8) == inside,
+                            _ => false,
+                        }
+                    }
+                },
+            }
+            if !fits { break }
+            at += taken
+            step += 1
+        }
+    }
+}
+
+priv fn is_word(c: u32, utf8: bool) -> bool { c == '_' || in_class(.Alnum, c, utf8) }
+
+priv fn is_at(line: [u8], at: u64, spot: Spot, utf8: bool) -> bool {
+    match spot {
+        .LineStart => return at == 0,
+        .LineEnd => return at == line.len,
+        _ => {},
+    }
+    let after = at < line.len && is_word(char_at(line, at, utf8).0, utf8)
+    let before = at > 0 && is_word(char_at(line, char_before(line, at, utf8), utf8).0, utf8)
+    match spot {
+        .WordStart => after && !before,
+        .WordEnd => before && !after,
+        .WordEdge => before != after,
+        _ => before == after,
+    }
+}

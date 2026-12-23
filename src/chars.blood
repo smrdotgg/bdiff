@@ -1,0 +1,257 @@
+namespace bdiff
+
+/// Bytes that are not part of a character are numbered from here.
+pub const NOT_A_CHAR: u32 = 0x11_0000
+
+/// The character at `at` and its length in bytes. Without `utf8`, every byte is a character.
+@inline
+pub fn char_at(d: [u8], at: u64, utf8: bool) -> (u32, u64) requires at < d.len {
+    let b = d[at]
+    if b < 128 || !utf8 { return (b.to_u32(), 1) }
+    let (more, first, least): (u64, u32, u32) = if b >= 0xc2 && b < 0xe0 { (1, b.to_u32() & 0x1f, 0x80) }
+        else if b >= 0xe0 && b < 0xf0 { (2, b.to_u32() & 0x0f, 0x800) }
+        else if b >= 0xf0 && b < 0xf5 { (3, b.to_u32() & 0x07, 0x1_0000) }
+        else { (0, 0, 0) }
+    if more == 0 || at + more >= d.len { return (NOT_A_CHAR + b.to_u32(), 1) }
+    let c = first
+    for i in 1..more + 1 {
+        let next = d[at + i]
+        if next & 0xc0 != 0x80 { return (NOT_A_CHAR + b.to_u32(), 1) }
+        c = c << 6 | (next.to_u32() & 0x3f)
+    }
+    if c < least || c >= NOT_A_CHAR || (c >= 0xd800 && c < 0xe000) { return (NOT_A_CHAR + b.to_u32(), 1) }
+    (c, more + 1)
+}
+
+/// Where the character that ends at `at` starts.
+pub fn char_before(d: [u8], at: u64, utf8: bool) -> u64 requires at > 0 && at <= d.len {
+    if utf8 {
+        for back in 2..5u64 {
+            if back <= at && char_at(d, at - back, true).1 == back { return at - back }
+        }
+    }
+    at - 1
+}
+
+@derive(Copy, Eq)
+pub enum Class { Alpha, Digit, Alnum, Upper, Lower, Space, Blank, Punct, Print, Graph, Cntrl, Xdigit }
+
+priv const CLASSES: [(str, Class); 12] = [
+    ("alpha", .Alpha), ("digit", .Digit), ("alnum", .Alnum), ("upper", .Upper), ("lower", .Lower), ("space", .Space),
+    ("blank", .Blank), ("punct", .Punct), ("print", .Print), ("graph", .Graph), ("cntrl", .Cntrl), ("xdigit", .Xdigit),
+]
+
+pub fn in_class(class: Class, c: u32, utf8: bool) -> bool {
+    if c < 128 {
+        let b = c.to_u8()
+        return match class {
+            .Alpha => std.text.is_ascii_alpha(b),
+            .Digit => std.text.is_ascii_digit(b),
+            .Alnum => std.text.is_ascii_alnum(b),
+            .Upper => std.text.is_ascii_upper(b),
+            .Lower => std.text.is_ascii_lower(b),
+            .Space => is_space(b),
+            .Blank => b == ' ' || b == '\t',
+            .Punct => b > ' ' && b < 127 && !std.text.is_ascii_alnum(b),
+            .Print => b >= ' ' && b < 127,
+            .Graph => b > ' ' && b < 127,
+            .Cntrl => b < ' ' || b == 127,
+            .Xdigit => std.text.is_ascii_hexdigit(b),
+        }
+    }
+    if !utf8 || c >= NOT_A_CHAR { return false }
+    let control = c < 0xa0
+    match class {
+        .Alpha => std.text.is_alphabetic(std.text.Char(c)),
+        .Alnum => std.text.is_alphanumeric(std.text.Char(c)),
+        .Upper => std.text.lower_char(std.text.Char(c)) != c,
+        .Lower => std.text.upper_char(std.text.Char(c)) != c,
+        .Space => std.text.is_whitespace(std.text.Char(c)),
+        .Punct => !control && !std.text.is_alphanumeric(std.text.Char(c)) && !std.text.is_whitespace(std.text.Char(c)),
+        .Print => !control,
+        .Graph => !control && !std.text.is_whitespace(std.text.Char(c)),
+        .Cntrl => control,
+        .Digit | .Blank | .Xdigit => false,
+    }
+}
+
+/// White space as C has it, without the newline that ends a line.
+@inline(always)
+pub fn is_space(b: u8) -> bool { b == ' ' || (b >= '\t' && b <= '\r' && b != '\n') }
+
+/// The characters a bracket expression stands for.
+pub struct CharSet {
+    ranges: Vec<(u32, u32)>
+    classes: Vec<Class>
+    outside: bool
+    utf8: bool
+}
+
+pub fn CharSet.has(s: CharSet, c: u32) -> bool {
+    let inside = s.ranges.any({ r => r.0 <= c && c <= r.1 }) || s.classes.any({ k => in_class(k, c, s.utf8) })
+    inside != s.outside
+}
+
+priv const UNMATCHED: str = "Unmatched [, [^, [:, [., or [="
+
+/// Reads a bracket expression from after its `[` to after its `]`. File name patterns also negate one
+/// with `!` and quote with a backslash.
+pub fn parse_set(p: [u8], mut at: u64, utf8: bool, in_name: bool) -> CharSet fails { BadPattern } {
+    let set = CharSet { ranges: [], classes: [], outside: false, utf8 }
+    if at < p.len && (p[at] == '^' || (in_name && p[at] == '!')) {
+        set.outside = true
+        at += 1
+    }
+    let first = true
+    loop {
+        if at >= p.len { fail BadPattern { why: UNMATCHED } }
+        if p[at] == ']' && !first {
+            at += 1
+            return set
+        }
+        first = false
+        if std.bytes.starts_with(p[at..], "[:") {
+            let end = p.find_byte(at + 2, p.len, ':')
+            if end + 1 < p.len && p[end + 1] == ']' {
+                let known = false
+                for c in CLASSES {
+                    if p[at + 2..end].eq(c.0) {
+                        set.classes.push(c.1)
+                        known = true
+                    }
+                }
+                if !known { fail BadPattern { why: "Invalid character class name" } }
+                at = end + 2
+                continue
+            }
+            if end == p.len { fail BadPattern { why: UNMATCHED } }
+        }
+        let low = set_member(p, mut at, utf8, in_name)?
+        let high = low
+        if at + 1 < p.len && p[at] == '-' && p[at + 1] != ']' {
+            at += 1
+            high = set_member(p, mut at, utf8, in_name)?
+            if high < low {
+                if in_name { continue }
+                fail BadPattern { why: "Invalid range end" }
+            }
+        }
+        set.ranges.push((low, high))
+    }
+}
+
+priv fn set_member(p: [u8], mut at: u64, utf8: bool, in_name: bool) -> u32 fails { BadPattern } {
+    if at + 1 < p.len && p[at] == '[' && (p[at + 1] == '.' || p[at + 1] == '=') {
+        if at + 2 >= p.len { fail BadPattern { why: UNMATCHED } }
+        let (c, len) = char_at(p, at + 2, utf8)
+        let end = at + 2 + len
+        if end + 1 >= p.len || p[end] != p[at + 1] || p[end + 1] != ']' { fail BadPattern { why: "Invalid collation character" } }
+        at = end + 2
+        return c
+    }
+    if in_name && p[at] == '\\' && at + 1 < p.len { at += 1 }
+    let (c, len) = char_at(p, at, utf8)
+    at += len
+    c
+}
+
+@derive(Copy)
+priv enum Piece {
+    Char { c: u32 }
+    AnyOne
+    AnyMany
+    Set { index: u64 }
+}
+
+/// A file name pattern of `-x`, as the shell reads one, except that `*` and `?` also match a leading dot.
+pub struct NamePattern {
+    pieces: Vec<Piece>
+    sets: Vec<CharSet>
+    fold: bool
+    utf8: bool
+}
+
+pub fn NamePattern.parse(p: [u8], fold: bool, utf8: bool) -> NamePattern {
+    let n = NamePattern { pieces: [], sets: [], fold, utf8 }
+    let at: u64 = 0
+    while at < p.len {
+        if p[at] == '*' {
+            at += 1
+            n.pieces.push(Piece.AnyMany)
+            continue
+        }
+        if p[at] == '?' {
+            at += 1
+            n.pieces.push(Piece.AnyOne)
+            continue
+        }
+        if p[at] == '[' {
+            let after = at + 1
+            let set = try parse_set(p, mut after, utf8, true)
+            if move set is .Ok(found) {
+                at = after
+                n.sets.push(move found)
+                n.pieces.push(Piece.Set { index: n.sets.len() - 1 })
+                continue
+            }
+        }
+        if p[at] == '\\' && at + 1 < p.len { at += 1 }
+        let (c, len) = char_at(p, at, utf8)
+        at += len
+        n.pieces.push(Piece.Char { c })
+    }
+    n
+}
+
+priv fn NamePattern.fits(n: NamePattern, piece: Piece, c: u32) -> bool {
+    match piece {
+        Piece.Char { c: want } => c == want || (n.fold && fold_char(c, n.utf8) == fold_char(want, n.utf8)),
+        Piece.AnyOne => true,
+        Piece.Set { index } => n.sets[index].has(c) || (n.fold && (n.sets[index].has(fold_char(c, n.utf8)) || n.sets[index].has(raise_char(c, n.utf8)))),
+        Piece.AnyMany => false,
+    }
+}
+
+pub fn NamePattern.matches(n: NamePattern, name: [u8]) -> bool {
+    let (i, at): (u64, u64) = (0, 0)
+    // Where to go on when the last `*` has to take one more character.
+    let retry: Option<(u64, u64)> = .None
+    loop {
+        if i < n.pieces.len() && n.pieces[i] is .AnyMany {
+            retry = .Some((i, at))
+            i += 1
+            continue
+        }
+        if at == name.len && i == n.pieces.len() { return true }
+        if at < name.len && i < n.pieces.len() {
+            let (c, len) = char_at(name, at, n.utf8)
+            if n.fits(n.pieces[i], c) {
+                i += 1
+                at += len
+                continue
+            }
+        }
+        let .Some(last) = retry else { return false }
+        if last.1 == name.len { return false }
+        retry = .Some((last.0, last.1 + char_at(name, last.1, n.utf8).1))
+        i = last.0 + 1
+        at = last.1 + char_at(name, last.1, n.utf8).1
+    }
+}
+
+priv fn fold_char(c: u32, utf8: bool) -> u32 {
+    if c < 128 { return std.text.ascii_lower(c.to_u8()).to_u32() }
+    if utf8 && c < NOT_A_CHAR { std.text.lower_char(std.text.Char(c)) } else { c }
+}
+
+priv fn raise_char(c: u32, utf8: bool) -> u32 {
+    if c < 128 { return std.text.ascii_upper(c.to_u8()).to_u32() }
+    if utf8 && c < NOT_A_CHAR { std.text.upper_char(std.text.Char(c)) } else { c }
+}
+
+/// A file name in lower case, for `--ignore-file-name-case`.
+pub fn fold_name(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(name.len)
+    for b in name { out.push(std.text.ascii_lower(b)) }
+    out
+}

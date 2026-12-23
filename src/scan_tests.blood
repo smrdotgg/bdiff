@@ -28,7 +28,7 @@ priv fn slow_tail(a: [u8], x: u64, b: [u8], y: u64) -> u64 {
 }
 
 /// Random text over a small alphabet, so lines repeat and newlines are common.
-priv fn noise(mut r: std.rand.Rng, max: u64, sparse: bool) -> Vec<u8> {
+pub fn noise(mut r: std.rand.Rng, max: u64, sparse: bool) -> Vec<u8> {
     let n = r.below(max + 1)
     let out: Vec<u8> = []
     for _ in 0..n {

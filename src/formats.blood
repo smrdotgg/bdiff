@@ -1,0 +1,367 @@
+namespace bdiff
+
+/// Two texts, what changed between them, and how to show it.
+pub struct Job {
+    pub o: view Options
+    pub a: view [u8]
+    pub b: view [u8]
+    pub script: view Script
+}
+
+/// One change: what the old file loses and the new file gains at the same place. A side without
+/// lines keeps its position with a count of zero.
+@derive(Copy)
+pub struct Change {
+    pub old: Run
+    pub new: Run
+    /// Lines before the change in each file.
+    pub old_line: u64
+    pub new_line: u64
+    /// Whether `-B` or `-I` says that it does not matter.
+    pub skip: bool
+}
+
+/// Walks a script change by change.
+pub struct Changes {
+    job: view Job
+    room: Room
+    i: u64 = 0
+    j: u64 = 0
+    /// Bytes and lines the changes so far removed from the old file and added to the new one.
+    old_bytes: u64 = 0
+    new_bytes: u64 = 0
+    old_lines: u64 = 0
+    new_lines: u64 = 0
+}
+
+pub fn Job.changes(j: view Job) -> Changes { Changes { job: j, room: Room.new() } }
+
+/// The change at the cursor. Where only one file changes, both hold the same bytes between changes,
+/// so the position in one gives the position in the other.
+pub fn Changes.next(mut c: Changes) -> Option<Change> {
+    let old = c.job.script.old.view_of()
+    let new = c.job.script.new.view_of()
+    let has_old = c.i < old.len
+    let has_new = c.j < new.len
+    if !has_old && !has_new { return .None }
+    let use_old = has_old && (!has_new || old[c.i].unchanged <= new[c.j].unchanged)
+    let use_new = has_new && (!has_old || new[c.j].unchanged <= old[c.i].unchanged)
+    let r = if use_old { old[c.i] } else {
+        let n = new[c.j]
+        Run { unchanged: n.unchanged, count: 0, at: n.at - c.new_bytes + c.old_bytes, bytes: 0 }
+    }
+    let s = if use_new { new[c.j] } else {
+        Run { unchanged: r.unchanged, count: 0, at: r.at - c.old_bytes + c.new_bytes, bytes: 0 }
+    }
+    if use_old { c.i += 1 }
+    if use_new { c.j += 1 }
+    c.old_bytes += r.bytes
+    c.new_bytes += s.bytes
+    let found = Change { old: r, new: s, old_line: r.unchanged + c.old_lines, new_line: r.unchanged + c.new_lines, skip: false }
+    c.old_lines += r.count
+    c.new_lines += s.count
+    if c.job.o.skips.any() {
+        let loose_end = !c.job.o.rules.keeps_end()
+        let room = std.mem.replace(mut c.room, Room.new())
+        let lost = c.job.a[r.at..r.at + r.bytes]
+        let gained = c.job.b[s.at..s.at + s.bytes]
+        found.skip = c.job.o.skips.cover(lost, loose_end, mut room)
+        if found.skip { found.skip = c.job.o.skips.cover(gained, loose_end, mut room) }
+        c.room = move room
+    }
+    .Some(found)
+}
+
+/// Whether any change matters.
+pub fn Job.differs(j: Job) -> bool {
+    if !j.o.skips.any() { return !j.script.is_empty() }
+    let changes = j.changes()
+    while changes.next() is .Some(c) { if !c.skip { return true } }
+    false
+}
+
+/// `first,last`, or only the last line of a shorter range.
+priv fn push_range(mut buf: std.bytes.Bytes, line: u64, count: u64, comma: u8) {
+    if count > 1 {
+        buf.push_u64(line + 1)
+        buf.push_byte(comma)
+    }
+    buf.push_u64(line + count)
+}
+
+/// The letter of a change: added, deleted or changed.
+priv fn Change.letter(c: Change) -> u8 { if c.old.count == 0 { 'a' } else if c.new.count == 0 { 'd' } else { 'c' } }
+
+pub fn write_normal(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let less = j.o.look.mark("<", true)
+    let more = j.o.look.mark(">", true)
+    let changes = j.changes()
+    while changes.next() is .Some(c) {
+        if c.skip { continue }
+        if out.color { out.buf.push_str(j.o.colors.place) }
+        push_range(mut out.buf, c.old_line, c.old.count, ',')
+        out.buf.push_byte(c.letter())
+        push_range(mut out.buf, c.new_line, c.new.count, ',')
+        if out.color { out.buf.push_str(j.o.colors.plain) }
+        out.buf.push_byte('\n')
+        push_lines(mut out, j.o, j.a, c.old.at, c.old.bytes, less, j.o.colors.deleted)?
+        if c.old.count > 0 && c.new.count > 0 { out.buf.push_str("---\n") }
+        push_lines(mut out, j.o, j.b, c.new.at, c.new.bytes, more, j.o.colors.added)?
+    }
+}
+
+/// Changes shown together, with the unchanged lines around them.
+priv struct Hunk {
+    changes: Vec<Change>
+    /// Where it starts and ends in each file.
+    old_from: u64
+    old_to: u64
+    new_from: u64
+    new_to: u64
+    /// Lines before it, and lines in it.
+    old_line: u64
+    new_line: u64
+    old_lines: u64
+    new_lines: u64
+}
+
+/// Groups changes whose context would touch.
+priv struct Hunks {
+    changes: Changes
+    ahead: Option<Change>
+}
+
+priv fn Job.hunks(j: view Job) -> Hunks {
+    let changes = j.changes()
+    let ahead = changes.next()
+    Hunks { changes: move changes, ahead }
+}
+
+priv fn Hunks.next(mut h: Hunks, j: Job) -> Option<Hunk> {
+    let context = j.o.context
+    loop {
+        let .Some(first) = h.ahead else { return .None }
+        let hunk: Vec<Change> = [first]
+        let matters = !first.skip
+        let last = first
+        loop {
+            h.ahead = h.changes.next()
+            let .Some(c) = h.ahead else { break }
+            let gap = c.old.unchanged - last.old.unchanged
+            // A change that does not matter only joins when it lies within the context.
+            if if c.skip { gap >= context } else { gap > std.num.min(context, std.u64.MAX / 2) * 2 } { break }
+            if !c.skip { matters = true }
+            hunk.push(c)
+            last = c
+        }
+        if !matters { continue }
+        let (from, new_from) = (first.old.at, first.new.at)
+        let before: u64 = 0
+        while before < context && from > 0 && new_from > 0 {
+            from = prev_line(j.a, from, 0)
+            new_from = prev_line(j.b, new_from, 0)
+            before += 1
+        }
+        let (to, new_to) = (last.old.at + last.old.bytes, last.new.at + last.new.bytes)
+        let after: u64 = 0
+        while after < context && to < j.a.len && new_to < j.b.len {
+            to = next_line(j.a, to, j.a.len)
+            new_to = next_line(j.b, new_to, j.b.len)
+            after += 1
+        }
+        return .Some(Hunk {
+            changes: move hunk, old_from: from, old_to: to, new_from, new_to,
+            old_line: first.old_line - before, new_line: first.new_line - before,
+            old_lines: last.old_line + last.old.count + after - (first.old_line - before),
+            new_lines: last.new_line + last.new.count + after - (first.new_line - before),
+        })
+    }
+}
+
+/// The last line before a hunk that `-p` or `-F` asks for.
+priv struct Heading {
+    /// Everything before this was looked at.
+    seen: u64 = 0
+    found: Option<(u64, u64)> = .None
+    room: Room
+}
+
+priv const HEADING_BYTES: u64 = 40
+
+/// Appends the heading for a hunk that starts at `from`.
+priv fn Heading.push(mut h: Heading, j: Job, from: u64, mut buf: std.bytes.Bytes) {
+    if j.o.headings.len() == 0 { return }
+    let at = from
+    let hit = false
+    while at > h.seen && !hit {
+        let start = prev_line(j.a, at, h.seen)
+        let line = j.a[start..if j.a[at - 1] == '\n' { at - 1 } else { at }]
+        for r in j.o.headings { if !hit && r.finds(line, mut h.room) { hit = true } }
+        if hit { h.found = .Some((start, start + line.len)) }
+        at = start
+    }
+    h.seen = from
+    let .Some(span) = h.found else { return }
+    let (start, end) = span
+    while start < end && is_space(j.a[start]) { start += 1 }
+    end = std.num.min(end, start + HEADING_BYTES)
+    while end > start && is_space(j.a[end - 1]) { end -= 1 }
+    buf.push_byte(' ')
+    buf.push_bytes(j.a[start..end])
+}
+
+/// `first,count` in the unified format. The count is left out when it is one.
+priv fn push_unified_range(mut buf: std.bytes.Bytes, first: u64, count: u64) {
+    buf.push_u64(if count == 0 { first } else { first + 1 })
+    if count != 1 {
+        buf.push_byte(',')
+        buf.push_u64(count)
+    }
+}
+
+pub fn write_unified(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let same = j.o.look.blank_mark()
+    let minus = j.o.look.mark("-", false)
+    let plus = j.o.look.mark("+", false)
+    let heading = Heading { room: Room.new() }
+    let hunks = j.hunks()
+    while hunks.next(j) is .Some(h) {
+        if out.color { out.buf.push_str(j.o.colors.place) }
+        out.buf.push_str("@@ -")
+        push_unified_range(mut out.buf, h.old_line, h.old_lines)
+        out.buf.push_str(" +")
+        push_unified_range(mut out.buf, h.new_line, h.new_lines)
+        out.buf.push_str(" @@")
+        if out.color { out.buf.push_str(j.o.colors.plain) }
+        heading.push(j, h.old_from, mut out.buf)
+        out.buf.push_byte('\n')
+        let at = h.old_from
+        for c in h.changes {
+            push_lines(mut out, j.o, j.a, at, c.old.at - at, same, "")?
+            push_lines(mut out, j.o, j.a, c.old.at, c.old.bytes, minus, j.o.colors.deleted)?
+            push_lines(mut out, j.o, j.b, c.new.at, c.new.bytes, plus, j.o.colors.added)?
+            at = c.old.at + c.old.bytes
+        }
+        push_lines(mut out, j.o, j.a, at, h.old_to - at, same, "")?
+    }
+}
+
+pub fn write_context(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let same = j.o.look.mark(" ", true)
+    let minus = j.o.look.mark("-", true)
+    let plus = j.o.look.mark("+", true)
+    let both = j.o.look.mark("!", true)
+    let heading = Heading { room: Room.new() }
+    let hunks = j.hunks()
+    while hunks.next(j) is .Some(h) {
+        out.buf.push_str("***************")
+        heading.push(j, h.old_from, mut out.buf)
+        out.buf.push_byte('\n')
+        push_context_range(mut out, j.o, "*** ", h.old_line, h.old_lines, " ****")
+        if h.changes.any({ c => c.old.count > 0 }) {
+            let at = h.old_from
+            for c in h.changes {
+                push_lines(mut out, j.o, j.a, at, c.old.at - at, same, j.o.colors.deleted)?
+                push_lines(mut out, j.o, j.a, c.old.at, c.old.bytes, if c.new.count > 0 { both } else { minus }, j.o.colors.deleted)?
+                at = c.old.at + c.old.bytes
+            }
+            push_lines(mut out, j.o, j.a, at, h.old_to - at, same, j.o.colors.deleted)?
+        }
+        push_context_range(mut out, j.o, "--- ", h.new_line, h.new_lines, " ----")
+        if h.changes.any({ c => c.new.count > 0 }) {
+            let at = h.new_from
+            for c in h.changes {
+                push_lines(mut out, j.o, j.b, at, c.new.at - at, same, j.o.colors.added)?
+                push_lines(mut out, j.o, j.b, c.new.at, c.new.bytes, if c.old.count > 0 { both } else { plus }, j.o.colors.added)?
+                at = c.new.at + c.new.bytes
+            }
+            push_lines(mut out, j.o, j.b, at, h.new_to - at, same, j.o.colors.added)?
+        }
+    }
+}
+
+priv fn push_context_range(mut out: Out, o: Options, before: str, line: u64, count: u64, after: str) {
+    if out.color { out.buf.push_str(o.colors.place) }
+    out.buf.push_str(before)
+    push_range(mut out.buf, line, count, ',')
+    out.buf.push_str(after)
+    if out.color { out.buf.push_str(o.colors.plain) }
+    out.buf.push_byte('\n')
+}
+
+/// Writes lines for `ed`, which ends its input at a line with only a dot. Such a line is written as two
+/// dots, and a command then removes one.
+priv fn push_ed_lines(mut out: Out, o: Options, d: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let none = Mark { lead: "", bare: "", again: false }
+    let typing = true
+    let at: u64 = 0
+    while at < d.len {
+        let next = next_line(d, at, d.len)
+        let line = d[at..if d[next - 1] == '\n' { next - 1 } else { next }]
+        at = next
+        if !typing { out.buf.push_str("a\n") }
+        typing = !line.eq(".")
+        if typing { push_text(mut out.buf, o.look, none, line) } else { out.buf.push_str("..\n.\ns/.//") }
+        out.buf.push_byte('\n')
+        if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
+    }
+    if typing { out.buf.push_str(".\n") }
+}
+
+/// Writes a script for `ed`, last change first, so that the line numbers stay right as it runs.
+pub fn write_ed(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all: Vec<Change> = []
+    let changes = j.changes()
+    while changes.next() is .Some(c) { if !c.skip { all.push(c) } }
+    all.reverse()
+    for c in all {
+        push_range(mut out.buf, c.old_line, c.old.count, ',')
+        out.buf.push_byte(c.letter())
+        out.buf.push_byte('\n')
+        if c.new.count > 0 { push_ed_lines(mut out, j.o, j.b[c.new.at..c.new.at + c.new.bytes])? }
+    }
+}
+
+/// Writes something like an `ed` script with the changes in the order of the file.
+pub fn write_forward_ed(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let changes = j.changes()
+    while changes.next() is .Some(c) {
+        if c.skip { continue }
+        out.buf.push_byte(c.letter())
+        push_range(mut out.buf, c.old_line, c.old.count, ' ')
+        out.buf.push_byte('\n')
+        if c.new.count == 0 { continue }
+        push_raw_lines(mut out, j.o, j.b[c.new.at..c.new.at + c.new.bytes], true)?
+        out.buf.push_str(".\n")
+    }
+}
+
+pub fn write_rcs(j: Job, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let changes = j.changes()
+    while changes.next() is .Some(c) {
+        if c.skip { continue }
+        if c.old.count > 0 { out.buf.push_str("d${c.old_line + 1} ${c.old.count}\n") }
+        if c.new.count == 0 { continue }
+        out.buf.push_str("a${c.old_line + c.old.count} ${c.new.count}\n")
+        push_raw_lines(mut out, j.o, j.b[c.new.at..c.new.at + c.new.bytes], false)?
+    }
+}
+
+/// Writes lines with nothing before them. `ends` gives a last line its missing newline.
+pub fn push_raw_lines(mut out: Out, o: Options, d: [u8], ends: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let none = Mark { lead: "", bare: "", again: false }
+    let at: u64 = 0
+    while at < d.len {
+        let next = if o.look.expand_tabs { next_line(d, at, d.len) } else { std.num.min(d.len, at + OUT_LIMIT) }
+        let ended = d[next - 1] == '\n'
+        if o.look.expand_tabs {
+            push_text(mut out.buf, o.look, none, d[at..if ended { next - 1 } else { next }])
+            if ended { out.buf.push_byte('\n') }
+        } else {
+            out.buf.push_bytes(d[at..next])
+        }
+        if next == d.len && !ended && ends { out.buf.push_byte('\n') }
+        at = next
+        if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
+    }
+}

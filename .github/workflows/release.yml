@@ -77,6 +77,6 @@ jobs:
       - name: Install as the README says
         run: |
           curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/install.sh" | BDIFF_VERSION="$GITHUB_REF_NAME" sh
-          [ "$(~/.local/bin/bdiff --version)" = "bdiff ${GITHUB_REF_NAME#v}" ]
+          [ "$(~/.local/bin/bdiff --version | tail -n 1)" = "bdiff ${GITHUB_REF_NAME#v}" ]
           printf 'a\nb\n' > a; printf 'a\nc\n' > b
           ~/.local/bin/bdiff -u a b || [ $? = 1 ]

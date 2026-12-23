@@ -1,38 +1,89 @@
 namespace bdiff
 
-pub const VERSION: str = "bdiff 0.1.1"
+/// Scripts take the version of `diff` from the first line, as its first number or its last word.
+pub const VERSION: str = "diff (bdiff, compatible with GNU diffutils) 3.10\nbdiff 0.2.0"
 
-priv const USAGE: str = """
-    Usage: bdiff [OPTION]... FILES
-    Compare FILES line by line. FILES are two files, two directories, or one of each.
-    Use '-' for standard input.
+pub const USAGE: str = """
+    Compare FILES line by line.
 
-      -u, -U NUM, --unified[=NUM]   unified format with NUM (default 3) lines of context
+    Output:
           --normal                  normal format (the default)
+      -u, -U NUM, --unified[=NUM]   unified format with NUM (default 3) lines of context
+      -c, -C NUM, --context[=NUM]   context format with NUM (default 3) lines of context
+      -y, --side-by-side            two columns
+      -W, --width=NUM                 at most NUM (default 130) print columns
+          --left-column               only the left column of unchanged lines
+          --suppress-common-lines     no unchanged lines
+      -e, --ed                      a script for ed
+      -n, --rcs                     RCS format
       -q, --brief                   report only when files differ
       -s, --report-identical-files  report when two files are the same
+
+      -p, --show-c-function         show which C function each change is in
+      -F, --show-function-line=RE   show the most recent line that matches RE
           --label LABEL             use LABEL instead of file name and timestamp
                                       (can be repeated)
           --color[=WHEN]            color the output; WHEN is always, never or auto
+          --palette=PALETTE         the colors, as in ad=32:de=31:hd=1:ln=36:rs=0
 
-      -r, --recursive               compare subdirectories too
-      -N, --new-file                treat absent files as empty
-      -a, --text                    treat all files as text
+      -t, --expand-tabs             turn tabs into spaces
+      -T, --initial-tab             put a tab before the text, so that tabs line up
+          --tabsize=NUM             tab stops every NUM (default 8) print columns
+          --suppress-blank-empty    no space or tab before empty lines
+      -l, --paginate                pass the output through pr
 
+    Directories:
+      -r, --recursive                 compare subdirectories too
+          --no-dereference            compare symbolic links, not what they lead to
+      -N, --new-file                  treat absent files as empty
+          --unidirectional-new-file   treat absent first files as empty
+          --ignore-file-name-case     ignore case in file names
+          --no-ignore-file-name-case  do not
+      -x, --exclude=PATTERN           leave out files that match PATTERN
+      -X, --exclude-from=FILE         leave out files that match any pattern in FILE
+      -S, --starting-file=FILE        start with FILE
+          --from-file=FILE            compare FILE to all operands
+          --to-file=FILE              compare all operands to FILE
+
+    Lines that count as equal:
+      -i, --ignore-case               lines that differ in case
+      -E, --ignore-tab-expansion      in tabs and the spaces they stand for
+      -Z, --ignore-trailing-space     in white space at the end
+      -b, --ignore-space-change       in the amount of white space
+      -w, --ignore-all-space          in any white space
+      -B, --ignore-blank-lines        leave out changes of only blank lines
+      -I, --ignore-matching-lines=RE  leave out changes of only lines that match RE
+      -a, --text                      treat all files as text
+          --strip-trailing-cr         ignore carriage returns at the end of lines
+
+    Merged output:
+      -D, --ifdef=NAME                both files in one, with '#ifdef NAME' around changes
+          --GTYPE-group-format=GFMT   format groups of lines; GTYPE is old, new, unchanged, changed
+          --line-format=LFMT          format all lines
+          --LTYPE-line-format=LFMT    format lines; LTYPE is old, new or unchanged
+      GFMT may hold %< and %> (the lines of each file), %= (common lines), %(A=B?T:E), and
+      %d and a letter for a number: F first line, L last line, N lines, E is F-1, M is L+1,
+      in lower case for the old file. LFMT may hold %L (a line), %l (without its newline) and
+      %dn (its number). Both may hold %%, %c'C' and %c'\\OOO'.
+
+    Search:
       -d, --minimal                 find the smallest set of changes, however long it takes
+          --horizon-lines=NUM       let changes slide over NUM lines of the common start and end
+          --speed-large-files       accepted; the default is already fast
           --patience                match lines that occur once in each file first
           --histogram               match runs around the rarest lines first
           --diff-algorithm=NAME     myers (default), minimal, patience or histogram
-          --horizon-lines=NUM       let changes slide over NUM lines of the common start and end
 
           --help                    show this help
       -v, --version                 show the version
 
+    FILES are two files, two directories, or one of each. With --from-file or --to-file there can be
+    any number. Use '-' for standard input.
     Exit status is 0 if the files are the same, 1 if they differ and 2 on trouble.
     """
 
 @derive(Copy, Eq, Show)
-pub enum Format { Normal, Unified }
+pub enum Format { Normal, Context, Unified, Ed, ForwardEd, Rcs, Columns, Merged }
 
 @derive(Copy, Eq, Show)
 pub enum Color { Never, Auto, Always }
@@ -44,16 +95,46 @@ pub struct Options {
     pub method: Method = .Myers
     pub brief: bool = false
     pub report_same: bool = false
-    pub recursive: bool = false
-    pub new_file: bool = false
     pub text: bool = false
+    pub strip_cr: bool = false
+    pub rules: Rules = Rules {}
+    pub skips: Skips = Skips {}
+    pub headings: Vec<Regex> = []
+    pub look: Look = Look {}
+    pub paginate: bool = false
     pub color: Color = .Never
+    pub colors: Colors = Colors {}
+    pub palette: Option<std.bytes.Bytes> = .None
+    /// Whether to act as if the output were a terminal.
+    pub presume_tty: bool = false
     pub labels: Vec<std.bytes.Bytes> = []
+    /// Print columns of `-y`.
+    pub width: u64 = 130
+    pub left_column: bool = false
+    pub skip_common: bool = false
+    pub merge_assist: bool = false
+    pub formats: Formats = Formats {}
+    pub recursive: bool = false
+    /// Whether absent files, or only absent first files, are empty.
+    pub new_file: bool = false
+    pub new_first: bool = false
+    pub follow: bool = true
+    pub fold_names: bool = false
+    pub excluded: Vec<NamePattern> = []
+    pub start: Option<std.bytes.Bytes> = .None
+    /// Whether directories are not looked into, as `diff3` wants it.
+    pub no_directory: bool = false
+    pub from_file: Option<std.bytes.Bytes> = .None
+    pub to_file: Option<std.bytes.Bytes> = .None
     pub files: Vec<std.path.OsPath> = []
     /// The options as typed, each after a space, for the `diff -r a/x b/x` line above each file.
     pub switches: std.bytes.Bytes = std.bytes.Bytes.new()
     pub help: bool = false
     pub version: bool = false
+    /// Whether the locale's characters are UTF-8.
+    pub utf8: bool = false
+    /// Whether times are written the way of the C locale, for the context format.
+    pub old_times: bool = false
 }
 
 /// Why the command line makes no sense.
@@ -63,13 +144,29 @@ pub struct Misuse {
     pub hint: bool = true
 }
 
+/// What the environment has to say about the options.
+pub struct Setting {
+    pub utf8: bool = false
+    pub old_times: bool = false
+    /// Whether options end at the first file, as POSIX has it.
+    pub posix: bool = false
+}
+
 priv fn shown(word: [u8]) -> str { std.text.from_utf8_lossy(word) }
 
-priv fn lines_arg(word: [u8], what: str) -> u64 fails { Misuse } {
+/// A number the way C reads one: after white space and a sign, and never too large.
+priv fn number_arg(word: [u8], what: str) -> u64 fails { Misuse } {
     let at: u64 = 0
-    let n = std.bytes.parse_u64(word, 10, mut at) catch { _ => fail Misuse { message: "invalid $what '${shown(word)}'" } }
-    if at != word.len { fail Misuse { message: "invalid $what '${shown(word)}'" } }
-    n
+    while at < word.len && (is_space(word[at]) || word[at] == '\n') { at += 1 }
+    if at < word.len && word[at] == '+' { at += 1 }
+    let n: u64 = 0
+    let from = at
+    while at < word.len && std.text.is_ascii_digit(word[at]) {
+        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (word[at] - '0').to_u64())
+        at += 1
+    }
+    if at == from || at < word.len { fail Misuse { message: "invalid $what '${shown(word)}'" } }
+    std.num.min(n, std.u64.MAX / 2)
 }
 
 priv fn method_arg(word: [u8]) -> Method fails { Misuse } {
@@ -87,71 +184,277 @@ priv fn color_arg(word: [u8]) -> Color fails { Misuse } {
     fail Misuse { message: "invalid color '${shown(word)}'" }
 }
 
-/// Long options, whether each takes a value (`Some(true)` when it must), and none that GNU diff
-/// spells differently.
-priv const LONG: [(str, Option<bool>); 20] = [
-    ("unified", .Some(false)), ("normal", .None), ("brief", .None), ("report-identical-files", .None),
-    ("label", .Some(true)), ("color", .Some(false)), ("recursive", .None), ("new-file", .None),
-    ("text", .None), ("minimal", .None), ("patience", .None), ("histogram", .None),
-    ("diff-algorithm", .Some(true)), ("horizon-lines", .Some(true)), ("speed-large-files", .None),
-    ("help", .None), ("version", .None), ("no-color", .None), ("no-dereference", .None), ("context", .Some(false)),
+@derive(Copy, Eq)
+priv enum Takes { Nothing, Value, MaybeValue }
+
+/// Long options in the order of their names, and whether each takes a value. The two that start with a
+/// dash are what `diff3` and the tests of GNU diff use.
+priv const LONG: [(str, Takes); 65] = [
+    ("-no-directory", .Nothing), ("-presume-output-tty", .Nothing), ("binary", .Nothing), ("brief", .Nothing),
+    ("changed-group-format", .Value), ("color", .MaybeValue), ("context", .MaybeValue), ("ed", .Nothing),
+    ("exclude", .Value), ("exclude-from", .Value), ("expand-tabs", .Nothing), ("forward-ed", .Nothing),
+    ("from-file", .Value), ("help", .Nothing), ("horizon-lines", .Value), ("ifdef", .Value),
+    ("ignore-all-space", .Nothing), ("ignore-blank-lines", .Nothing), ("ignore-case", .Nothing), ("ignore-file-name-case", .Nothing),
+    ("ignore-matching-lines", .Value), ("ignore-space-change", .Nothing), ("ignore-tab-expansion", .Nothing), ("ignore-trailing-space", .Nothing),
+    ("inhibit-hunk-merge", .Nothing), ("initial-tab", .Nothing), ("label", .Value), ("left-column", .Nothing),
+    ("line-format", .Value), ("minimal", .Nothing), ("new-file", .Nothing), ("new-group-format", .Value),
+    ("new-line-format", .Value), ("no-dereference", .Nothing), ("no-ignore-file-name-case", .Nothing), ("normal", .Nothing),
+    ("old-group-format", .Value), ("old-line-format", .Value), ("paginate", .Nothing), ("palette", .Value),
+    ("rcs", .Nothing), ("recursive", .Nothing), ("report-identical-files", .Nothing), ("sdiff-merge-assist", .Nothing),
+    ("show-c-function", .Nothing), ("show-function-line", .Value), ("side-by-side", .Nothing), ("speed-large-files", .Nothing),
+    ("starting-file", .Value), ("strip-trailing-cr", .Nothing), ("suppress-blank-empty", .Nothing), ("suppress-common-lines", .Nothing),
+    ("tabsize", .Value), ("text", .Nothing), ("to-file", .Value), ("unchanged-group-format", .Value),
+    ("unchanged-line-format", .Value), ("unidirectional-new-file", .Nothing), ("unified", .MaybeValue), ("version", .Nothing),
+    ("width", .Value),
+    ("patience", .Nothing), ("histogram", .Nothing), ("diff-algorithm", .Value), ("no-color", .Nothing),
 ]
 
-priv fn set_long(mut o: Options, name: str, value: Option<[u8]>) fails { Misuse } {
+/// Options from here on are not in GNU diff. They need their whole name, so that every short form of a
+/// GNU name keeps its meaning.
+priv const OWN_FROM: u64 = 61
+
+/// The long name of each letter.
+priv const SHORT: [(u8, str); 36] = [
+    ('a', "text"), ('b', "ignore-space-change"), ('B', "ignore-blank-lines"), ('c', "context"), ('C', "context"),
+    ('d', "minimal"), ('D', "ifdef"), ('e', "ed"), ('E', "ignore-tab-expansion"), ('f', "forward-ed"),
+    ('F', "show-function-line"), ('h', ""), ('H', "speed-large-files"), ('i', "ignore-case"), ('I', "ignore-matching-lines"),
+    ('l', "paginate"), ('L', "label"), ('n', "rcs"), ('N', "new-file"), ('p', "show-c-function"),
+    ('P', "unidirectional-new-file"), ('q', "brief"), ('r', "recursive"), ('s', "report-identical-files"), ('S', "starting-file"),
+    ('t', "expand-tabs"), ('T', "initial-tab"), ('u', "unified"), ('U', "unified"), ('v', "version"),
+    ('w', "ignore-all-space"), ('W', "width"), ('x', "exclude"), ('X', "exclude-from"),
+    ('y', "side-by-side"), ('Z', "ignore-trailing-space"),
+]
+
+/// The letters that take a value.
+priv const VALUE_LETTERS: [u8; 10] = b"CDFILSUWxX"
+
+/// What the options said so far that decides what later ones may say.
+priv struct Said {
+    format: Option<Format> = .None
+    context: Option<u64> = .None
+    /// Whether a long option or a number set the context. The old `-NUM` can only raise that.
+    context_given: bool = false
+    /// Whether the option being read is a letter.
+    by_letter: bool = false
+    /// From the old `-NUM`. The digits of all words make one number.
+    old_context: Option<u64> = .None
+    c_function: bool = false
+    width: Option<u64> = .None
+    tabsize: Option<u64> = .None
+}
+
+priv fn choose(mut said: Said, format: Format) fails { Misuse } {
+    if said.format is .Some(f) && f != format { fail Misuse { message: "conflicting output style options" } }
+    said.format = .Some(format)
+}
+
+/// Sets an option that may be given again only with the same value.
+priv fn set_once(mut slot: Option<std.bytes.Bytes>, value: [u8], option: str) fails { Misuse } {
+    if slot is .Some(old) && !old.view_of().eq(value) { fail Misuse { message: "conflicting $option option value '${shown(value)}'" } }
+    slot = .Some(bytes_of(value))
+}
+
+priv fn once<T: Eq + Copy>(mut slot: Option<T>, value: T, what: str) fails { Misuse } {
+    if slot is .Some(old) && old != value { fail Misuse { message: "conflicting $what options", hint: false } }
+    slot = .Some(value)
+}
+
+priv fn pattern_arg(word: [u8], utf8: bool) -> Regex fails { Misuse } {
+    Regex.parse(word, utf8) catch { BadPattern { why } => fail Misuse { message: "${shown(word)}: $why", hint: false } }
+}
+
+priv fn space_or(old: Space, new: Space) -> Space {
+    if new.rank() > old.rank() { new } else { old }
+}
+
+priv fn Space.rank(s: Space) -> u64 {
+    match s {
+        .Exact => 0,
+        .Tabs => 1,
+        .End => 2,
+        .Amount => 3,
+        .None => 4,
+    }
+}
+
+/// The group formats of `-D NAME`.
+priv fn set_ifdef(mut f: Formats, name: str) fails { Misuse } {
+    set_once(mut f.old_group, "#ifndef $name\n%<#endif /* ! $name */\n", "-D")?
+    set_once(mut f.new_group, "#ifdef $name\n%>#endif /* $name */\n", "-D")?
+    set_once(mut f.same_group, "%=", "-D")?
+    set_once(mut f.changed_group, "#ifndef $name\n%<#else /* $name */\n%>#endif /* $name */\n", "-D")?
+}
+
+priv fn set_long(mut o: Options, mut said: Said, name: str, value: Option<[u8]>) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse } {
+    let v = value ?? []
     match name {
-        "unified" => {
-            o.format = .Unified
-            if value is .Some(v) { o.context = lines_arg(v, "context length")? }
-        },
-        "normal" => o.format = .Normal,
+        "-no-directory" => o.no_directory = true,
+        "-presume-output-tty" => o.presume_tty = true,
         "brief" => o.brief = true,
-        "report-identical-files" => o.report_same = true,
+        "changed-group-format" => {
+            choose(mut said, .Merged)?
+            set_once(mut o.formats.changed_group, v, "--changed-group-format")?
+        },
+        "color" => o.color = if value is .Some(_) { color_arg(v)? } else { .Auto },
+        "no-color" => o.color = .Never,
+        "context" | "unified" => {
+            choose(mut said, if name == "context" { .Context } else { .Unified })?
+            let n: u64 = if value is .Some(_) { number_arg(v, "context length")? } else { 3 }
+            said.context = .Some(std.num.max(said.context ?? 0, n))
+            if value is .Some(_) || !said.by_letter { said.context_given = true }
+        },
+        "ed" => choose(mut said, .Ed)?,
+        "forward-ed" => choose(mut said, .ForwardEd)?,
+        "rcs" => choose(mut said, .Rcs)?,
+        "normal" => choose(mut said, .Normal)?,
+        "side-by-side" => choose(mut said, .Columns)?,
+        "sdiff-merge-assist" => {
+            choose(mut said, .Columns)?
+            o.merge_assist = true
+        },
+        "exclude" => o.excluded.push(NamePattern.parse(v, o.fold_names, o.utf8)),
+        "exclude-from" => read_excluded(mut o, v)?,
+        "expand-tabs" => o.look.expand_tabs = true,
+        "from-file" => set_once(mut o.from_file, v, "--from-file")?,
+        "to-file" => set_once(mut o.to_file, v, "--to-file")?,
+        "help" => o.help = true,
+        "horizon-lines" => o.horizon = std.num.max(o.horizon, number_arg(v, "horizon length")?),
+        "ifdef" => {
+            choose(mut said, .Merged)?
+            set_ifdef(mut o.formats, shown(v))?
+        },
+        "ignore-all-space" => o.rules.space = space_or(o.rules.space, .None),
+        "ignore-space-change" => o.rules.space = space_or(o.rules.space, .Amount),
+        "ignore-tab-expansion" => o.rules.space = space_or(o.rules.space, .Tabs),
+        "ignore-trailing-space" => o.rules.space = space_or(o.rules.space, .End),
+        "ignore-blank-lines" => o.skips.blank = true,
+        "ignore-case" => o.rules.fold = true,
+        "ignore-file-name-case" => o.fold_names = true,
+        "no-ignore-file-name-case" => o.fold_names = false,
+        "ignore-matching-lines" => o.skips.matching.push(pattern_arg(v, o.utf8)?),
+        "initial-tab" => o.look.initial_tab = true,
         "label" => {
-            if value is .Some(v) { o.labels.push(std.bytes.Bytes.from_vec(v.to_vec())) }
+            o.labels.push(bytes_of(v))
             if o.labels.len() > 2 { fail Misuse { message: "too many file label options", hint: false } }
         },
-        "color" => o.color = if value is .Some(v) { color_arg(v)? } else { .Auto },
-        "no-color" => o.color = .Never,
-        "recursive" => o.recursive = true,
-        "new-file" => o.new_file = true,
-        "text" => o.text = true,
+        "left-column" => o.left_column = true,
+        "line-format" => {
+            choose(mut said, .Merged)?
+            set_once(mut o.formats.old_line, v, "--line-format")?
+            set_once(mut o.formats.new_line, v, "--line-format")?
+            set_once(mut o.formats.same_line, v, "--line-format")?
+        },
         "minimal" => o.method = .Minimal,
         "patience" => o.method = .Patience,
         "histogram" => o.method = .Histogram,
-        "diff-algorithm" => if value is .Some(v) { o.method = method_arg(v)? },
-        "horizon-lines" => if value is .Some(v) { o.horizon = lines_arg(v, "horizon length")? },
-        // The default search is already the fast one.
-        "speed-large-files" => {},
-        "help" => o.help = true,
+        "diff-algorithm" => o.method = method_arg(v)?,
+        "new-file" => o.new_file = true,
+        "unidirectional-new-file" => o.new_first = true,
+        "new-group-format" => {
+            choose(mut said, .Merged)?
+            set_once(mut o.formats.new_group, v, "--new-group-format")?
+        },
+        "new-line-format" => {
+            choose(mut said, .Merged)?
+            set_once(mut o.formats.new_line, v, "--new-line-format")?
+        },
+        "no-dereference" => o.follow = false,
+        "old-group-format" => {
+            choose(mut said, .Merged)?
+            set_once(mut o.formats.old_group, v, "--old-group-format")?
+        },
+        "old-line-format" => {
+            choose(mut said, .Merged)?
+            set_once(mut o.formats.old_line, v, "--old-line-format")?
+        },
+        "unchanged-group-format" => {
+            choose(mut said, .Merged)?
+            set_once(mut o.formats.same_group, v, "--unchanged-group-format")?
+        },
+        "unchanged-line-format" => {
+            choose(mut said, .Merged)?
+            set_once(mut o.formats.same_line, v, "--unchanged-line-format")?
+        },
+        "paginate" => o.paginate = true,
+        "palette" => o.palette = .Some(bytes_of(v)),
+        "recursive" => o.recursive = true,
+        "report-identical-files" => o.report_same = true,
+        "show-c-function" => {
+            said.c_function = true
+            o.headings.push(pattern_arg("^[[:alpha:]$$_]", o.utf8)?)
+        },
+        "show-function-line" => o.headings.push(pattern_arg(v, o.utf8)?),
+        "starting-file" => set_once(mut o.start, v, "-S")?,
+        "strip-trailing-cr" => o.strip_cr = true,
+        "suppress-blank-empty" => o.look.bare_blank = true,
+        "suppress-common-lines" => o.skip_common = true,
+        "tabsize" => {
+            let n = number_arg(v, "tabsize")?
+            if n == 0 { fail Misuse { message: "invalid tabsize '${shown(v)}'" } }
+            once(mut said.tabsize, n, "tabsize")?
+        },
+        "text" => o.text = true,
         "version" => o.version = true,
-        _ => fail Misuse { message: "option '--$name' is not supported" },
+        "width" => {
+            let n = number_arg(v, "width")?
+            if n == 0 { fail Misuse { message: "invalid width '${shown(v)}'" } }
+            once(mut said.width, n, "width")?
+        },
+        // The search is fast and hunks stay apart anyway, and no text is ever converted.
+        _ => {},
     }
 }
 
-/// Finds the one long option `name` is short for.
-priv fn long_option(name: [u8]) -> (str, Option<bool>) fails { Misuse } {
-    let found: Option<u64> = .None
-    for i in 0..LONG.len() {
-        if name.eq(LONG[i].0) { return LONG[i] }
-        if std.bytes.starts_with(LONG[i].0, name) {
-            if found is .Some(_) { fail Misuse { message: "option '--${shown(name)}' is ambiguous" } }
-            found = .Some(i)
-        }
+/// Reads the patterns of `-X`, one on each line. White space at the end of a line does not count.
+priv fn read_excluded(mut o: Options, path: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse } {
+    let side = Side { path: std.path.OsPath.from_bytes(path) }
+    let info: Option<std.sys.Stat> = .None
+    let map = read_side(side, mut info) catch { e => fail Misuse { message: "${shown(path)}: ${e.kind.message()}", hint: false } }
+    defer close_map(move map)
+    let d = map.view_of()
+    let at: u64 = 0
+    while at < d.len {
+        let next = next_line(d, at, d.len)
+        let end = next
+        while end > at && (is_space(d[end - 1]) || d[end - 1] == '\n') { end -= 1 }
+        if end > at { o.excluded.push(NamePattern.parse(d[at..end], o.fold_names, o.utf8)) }
+        at = next
     }
-    let .Some(i) = found else { fail Misuse { message: "unrecognized option '--${shown(name)}'" } }
-    LONG[i]
+}
+
+/// Finds the one long option `word`, without its dashes, is short for.
+priv fn long_option(word: [u8], name: [u8]) -> (str, Takes) fails { Misuse } {
+    let found: Vec<u64> = []
+    for i in 0..LONG.len() {
+        if name.len > 0 && name.eq(LONG[i].0) { return LONG[i] }
+        if i < OWN_FROM && std.bytes.starts_with(LONG[i].0, name) { found.push(i) }
+    }
+    if found.len() == 0 { fail Misuse { message: "unrecognized option '--${shown(word)}'" } }
+    if found.len() > 1 {
+        let all = ""
+        for i in found { all.push(" '--${LONG[i].0}'") }
+        fail Misuse { message: "option '--${shown(word)}' is ambiguous; possibilities:$all" }
+    }
+    LONG[found[0]]
+}
+
+priv fn long_name(letter: u8) -> Option<str> {
+    for i in 0..SHORT.len() { if SHORT[i].0 == letter { return .Some(SHORT[i].1) } }
+    .None
 }
 
 /// Reads the words after the program's name.
-pub fn parse_options(words: Vec<std.bytes.Bytes>) -> Options fails { Misuse } {
-    let o = Options {}
+pub fn parse_options(words: Vec<std.bytes.Bytes>, setting: Setting) -> Options needs { std.sys.Fs, std.sys.Stdio } fails { Misuse } {
+    let o = Options { utf8: setting.utf8, old_times: setting.old_times }
+    let said = Said {}
     let i: u64 = 0
     let only_files = false
-    while i < words.len() {
+    while i < words.len() && !o.help && !o.version {
         let word = words[i].view_of()
         i += 1
         if only_files || word.len < 2 || word[0] != '-' {
             o.files.push(std.path.OsPath.from_bytes(word))
+            if setting.posix { only_files = true }
             continue
         }
         if word.eq("--") {
@@ -162,50 +465,55 @@ pub fn parse_options(words: Vec<std.bytes.Bytes>) -> Options fails { Misuse } {
         push_shell_word(mut o.switches, word)
         if word[1] == '-' {
             let equals = word.find_byte(2, word.len, '=')
-            let (name, takes) = long_option(word[2..equals])?
+            let (name, takes) = long_option(word[2..], word[2..equals])?
             let value: Option<[u8]> = if equals < word.len { .Some(word[equals + 1..]) } else { .None }
-            if value is .Some(_) && takes is .None { fail Misuse { message: "option '--$name' doesn't allow an argument" } }
-            if value is .None && takes is .Some(true) {
+            if value is .Some(_) && takes is .Nothing { fail Misuse { message: "option '--$name' doesn't allow an argument" } }
+            if value is .None && takes is .Value {
                 if i == words.len() { fail Misuse { message: "option '--$name' requires an argument" } }
                 value = .Some(words[i].view_of())
                 o.switches.push_byte(' ')
                 push_shell_word(mut o.switches, words[i])
                 i += 1
             }
-            set_long(mut o, name, value)?
+            said.by_letter = false
+            set_long(mut o, mut said, name, value)?
             continue
         }
+        said.by_letter = true
         let at: u64 = 1
-        while at < word.len {
+        while at < word.len && !o.version {
             let c = word[at]
             at += 1
-            match c {
-                'u' => o.format = .Unified,
-                'q' => o.brief = true,
-                's' => o.report_same = true,
-                'r' => o.recursive = true,
-                'N' => o.new_file = true,
-                'a' => o.text = true,
-                'd' => o.method = .Minimal,
-                'H' => {},
-                'v' => o.version = true,
-                'U' | 'L' => {
-                    let value = word[at..]
-                    if at == word.len {
-                        if i == words.len() { fail Misuse { message: "option requires an argument -- '${shown([c])}'" } }
-                        value = words[i].view_of()
-                        o.switches.push_byte(' ')
-                        push_shell_word(mut o.switches, words[i])
-                        i += 1
-                    }
-                    at = word.len
-                    set_long(mut o, if c == 'U' { "unified" } else { "label" }, .Some(value))?
-                },
-                'b' | 'B' | 'c' | 'C' | 'D' | 'e' | 'E' | 'F' | 'i' | 'I' | 'l' | 'n' | 'p' | 'S' | 't' | 'T' | 'w' | 'W' | 'x' | 'X' | 'y' | 'Z' =>
-                    fail Misuse { message: "option '-${shown([c])}' is not supported" },
-                _ => fail Misuse { message: "invalid option -- '${shown([c])}'" },
+            if std.text.is_ascii_digit(c) {
+                said.old_context = .Some(std.u64.saturating_add(std.u64.saturating_mul(said.old_context ?? 0, 10), (c - '0').to_u64()))
+                continue
             }
+            let .Some(long) = long_name(c) else { fail Misuse { message: "invalid option -- '${shown([c])}'" } }
+            let value: Option<[u8]> = .None
+            if VALUE_LETTERS.any({ x => x == c }) {
+                value = .Some(word[at..])
+                if at == word.len {
+                    if i == words.len() { fail Misuse { message: "option requires an argument -- '${shown([c])}'" } }
+                    value = .Some(words[i].view_of())
+                    o.switches.push_byte(' ')
+                    push_shell_word(mut o.switches, words[i])
+                    i += 1
+                }
+                at = word.len
+            }
+            set_long(mut o, mut said, long, value)?
         }
     }
+    settle(mut o, said)
     o
+}
+
+/// Works out what the options mean together.
+priv fn settle(mut o: Options, said: Said) {
+    o.format = said.format ?? (if said.c_function { .Context } else { .Normal })
+    o.context = said.context ?? 3
+    if said.old_context is .Some(n) && (!said.context_given || n > o.context) { o.context = n }
+    if said.width is .Some(n) { o.width = n }
+    if said.tabsize is .Some(n) { o.look.tabsize = n }
+    o.rules.tabsize = o.look.tabsize
 }

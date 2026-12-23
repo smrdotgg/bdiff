@@ -17,8 +17,12 @@ priv fn push_quoted(mut buf: std.bytes.Bytes, o: Options, s: Side, index: u64) {
     if o.labels.get_view(index) is .Some(label) { push_name(mut buf, label.view_of()) } else { push_name(mut buf, s.path.view_of()) }
 }
 
+/// Starts a message that is not part of the changes. `sdiff` copies lines that start with a space.
+pub fn start_message(mut out: Out, o: Options) { if o.merge_assist { out.buf.push_byte(' ') } }
+
 /// Writes `Files a and b differ` and its relatives.
 pub fn push_verdict(mut out: Out, o: Options, before: str, a: Side, b: Side, after: str) {
+    start_message(mut out, o)
     out.buf.push_str(before)
     push_shown(mut out.buf, o, a, 0)
     out.buf.push_str(" and ")
@@ -26,9 +30,9 @@ pub fn push_verdict(mut out: Out, o: Options, before: str, a: Side, b: Side, aft
     out.buf.push_str(after)
 }
 
-/// The title of one file in the unified format: its label, or its name and time.
+/// The title of one file in the context and unified formats: its label, or its name and time.
 priv fn push_title(o: Options, s: Side, info: Option<std.sys.Stat>, index: u64, mark: str, mut out: Out) needs { std.sys.Clock } {
-    if out.color { out.buf.push_str(BOLD) }
+    if out.color { out.buf.push_str(o.colors.title) }
     out.buf.push_str(mark)
     if o.labels.get_view(index) is .Some(label) {
         out.buf.push_bytes(label.view_of())
@@ -36,17 +40,45 @@ priv fn push_title(o: Options, s: Side, info: Option<std.sys.Stat>, index: u64, 
         push_name(mut out.buf, s.path.view_of())
         out.buf.push_byte('\t')
         let epoch = std.time.Timestamp { ns: 0 }
-        push_time(mut out.buf, if info is .Some(i) { i.modified } else if s.missing { epoch } else { std.sys.Clock.wall() })
+        let when = if info is .Some(i) { i.modified } else if s.missing { epoch } else { std.sys.Clock.wall() }
+        if o.format is .Context && o.old_times { push_old_time(mut out.buf, when) } else { push_time(mut out.buf, when) }
     }
-    if out.color { out.buf.push_str(PLAIN) }
+    if out.color { out.buf.push_str(o.colors.plain) }
     out.buf.push_byte('\n')
 }
 
-/// Reads both sides, reporting each one that cannot be read.
-priv fn read_pair(a: Side, b: Side, mut a_info: Option<std.sys.Stat>, mut b_info: Option<std.sys.Stat>, mut out: Out) -> Option<(std.ReadMap, std.ReadMap)>
+/// Reads both sides, reporting each one that cannot be read. Of open-ended ones whose bytes alone
+/// count, this may keep only a part, and then `equal` says how they compare.
+priv fn read_pair(a: Side, b: Side, bytes_only: bool, text: bool, mut a_info: Option<std.sys.Stat>, mut b_info: Option<std.sys.Stat>, mut equal: Option<bool>, mut out: Out)
+    -> Option<(std.ReadMap, std.ReadMap)>
     needs { std.sys.Fs, std.sys.Stdio }
 {
+    if a.path.is_dash() || b.path.is_dash() { out.stdin_spent = true }
+    if (a.is_open_ended() || b.is_open_ended()) && !same_file(a, b) {
+        let x = std.bytes.Bytes.new()
+        let y = std.bytes.Bytes.new()
+        let found = try read_pieces(a, b, bytes_only, text, mut x, mut y)
+        match found {
+            .Ok(known) => equal = known,
+            .Err(e) => {
+                out.complain_io(e)
+                return .None
+            },
+        }
+        return .Some((std.ReadMap.from_bytes(move x), std.ReadMap.from_bytes(move y)))
+    }
     let x = try read_side(a, mut a_info)
+    if a.path.is_dash() && b.path.is_dash() {
+        // Standard input can be read only once.
+        let copy = if x is .Ok(p) { bytes_of(p.view_of()) } else { std.bytes.Bytes.new() }
+        return match move x {
+            .Ok(p) => .Some((move p, std.ReadMap.from_bytes(move copy))),
+            .Err(e) => {
+                out.complain_io(e)
+                .None
+            },
+        }
+    }
     let y = try read_side(b, mut b_info)
     if x is .Err(e) { out.complain_io(e) }
     if y is .Err(e) { out.complain_io(e) }
@@ -65,61 +97,188 @@ priv fn read_pair(a: Side, b: Side, mut a_info: Option<std.sys.Stat>, mut b_info
     }
 }
 
+/// The command line that would compare only these two files.
+priv fn push_command(mut buf: std.bytes.Bytes, o: Options, a: Side, b: Side) {
+    buf.push_str("diff")
+    buf.push_bytes(o.switches.view_of())
+    buf.push_byte(' ')
+    push_quoted(mut buf, o, a, 0)
+    buf.push_byte(' ')
+    push_quoted(mut buf, o, b, 1)
+}
+
+/// Writes the changes in the format asked for.
+priv fn write_changes(j: Job, a: Side, b: Side, a_info: Option<std.sys.Stat>, b_info: Option<std.sys.Stat>, mut out: Out)
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    match j.o.format {
+        .Normal => write_normal(j, mut out)?,
+        .Context => {
+            push_title(j.o, a, a_info, 0, "*** ", mut out)
+            push_title(j.o, b, b_info, 1, "--- ", mut out)
+            write_context(j, mut out)?
+        },
+        .Unified => {
+            push_title(j.o, a, a_info, 0, "--- ", mut out)
+            push_title(j.o, b, b_info, 1, "+++ ", mut out)
+            write_unified(j, mut out)?
+        },
+        .Ed => write_ed(j, mut out)?,
+        .ForwardEd => write_forward_ed(j, mut out)?,
+        .Rcs => write_rcs(j, mut out)?,
+        .Columns => write_columns(j, mut out)?,
+        .Merged => write_groups(j, mut out)?,
+    }
+}
+
+/// Passes text through `pr`, with `title` at the top of every page.
+priv fn paginate(text: [u8], title: std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {
+    let pr = std.sys.RawCommand.new([
+        bytes_of("pr"),
+        bytes_of("-h"),
+        title.clone(),
+    ])
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_stdin_raw(pr, how)?
+    let written = try child.write_all(text)
+    let _ = child.close_exit()?
+    written?
+}
+
+/// Compares two symbolic links by the names they hold. A link never equals anything else.
+priv fn diff_links(o: Options, a: Side, b: Side, mut out: Out) -> u8 needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if a.missing || b.missing {
+        out.complain_io(std.sys.io_of(std.os.ENOENT, (if a.missing { a } else { b }).path.to_str_lossy()))
+        return TROUBLE
+    }
+    if !(a.kind is .Symlink && b.kind is .Symlink) {
+        push_kinds(mut out, o, a, b)
+        return DIFFERENT
+    }
+    if link_target(a)?.eq(link_target(b)?) {
+        if o.report_same { push_verdict(mut out, o, "Files ", a, b, " are identical\n") }
+        return SAME
+    }
+    push_verdict(mut out, o, "Symbolic links ", a, b, " differ\n")
+    DIFFERENT
+}
+
+/// Writes `File a is a directory while file b is a fifo` and its relatives.
+pub fn push_kinds(mut out: Out, o: Options, a: Side, b: Side) {
+    start_message(mut out, o)
+    out.buf.push_str("File ")
+    push_shown(mut out.buf, o, a, 0)
+    out.buf.push_str(" is a ${describe(a)} while file ")
+    push_shown(mut out.buf, o, b, 1)
+    out.buf.push_str(" is a ${describe(b)}\n")
+}
+
+/// Two files as they are named and dated in the output.
+priv struct Pair {
+    a: view Side
+    b: view Side
+    a_info: Option<std.sys.Stat>
+    b_info: Option<std.sys.Stat>
+    nested: bool
+}
+
+priv fn made_or(made: std.bytes.Bytes, raw: [u8]) -> [u8] { if made.len() > 0 { made.view_of() } else { raw } }
+
+/// Compares two texts line by line, as `diff_files` does with its files.
+priv fn diff_texts(o: Options, p: Pair, x: [u8], y: [u8], mut out: Out) -> Option<u8>
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    let status = SAME
+    let shows_all = o.shows_all()
+    if out.held && shows_all && x.len + y.len > HOLD_LIMIT { return .None }
+    // An `ed` script cannot leave out the last newline, so there it is only an error.
+    let for_ed = !o.brief && (o.format is .Ed || o.format is .ForwardEd)
+    let rules = o.rules
+    rules.any_end = for_ed && (lacks_end(x) || lacks_end(y))
+    let context = if o.format is .Unified || o.format is .Context { o.context } else { 0 }
+    let how = Search { method: o.method, horizon: std.num.max(o.horizon, context) }
+    let s = if rules.is_exact() { compare(x, y, how) } else { compare_loosely(x, y, how, rules) }
+    if out.held && changed_bytes(s.old) + changed_bytes(s.new) > HOLD_LIMIT { return .None }
+    let j = Job { o, a: x, b: y, script: s }
+    let differs = j.differs()
+    if differs { status = DIFFERENT }
+    if o.brief {
+        if differs { push_verdict(mut out, o, "Files ", p.a, p.b, " differ\n") }
+    } else if (differs || shows_all) && o.paginate {
+        let title = std.bytes.Bytes.new()
+        push_command(mut title, o, p.a, p.b)
+        let page = Out.holding(out)
+        write_changes(j, p.a, p.b, p.a_info, p.b_info, mut page)?
+        if page.buf.len() > 0 { paginate(page.buf.view_of(), title)? }
+    } else if differs || shows_all {
+        if p.nested {
+            push_command(mut out.buf, o, p.a, p.b)
+            out.buf.push_byte('\n')
+        }
+        write_changes(j, p.a, p.b, p.a_info, p.b_info, mut out)?
+    }
+    if for_ed {
+        for side in 0..2u64 {
+            if !lacks_end(if side == 0 { x } else { y }) { continue }
+            let name = std.bytes.Bytes.new()
+            push_shown(mut name, o, if side == 0 { p.a } else { p.b }, side)
+            if !out.held { out.flush()? }
+            out.complain("${std.text.from_utf8_lossy(name.view_of())}: No newline at end of file\n")
+            status = TROUBLE
+        }
+    }
+    .Some(status)
+}
+
 /// Compares two files and gives the exit status. `nested` puts the command line above the changes,
 /// as a recursive run does. Without a status, the changes are too long to hold back, and nothing was
 /// written.
 pub fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> Option<u8>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process } fails { std.sys.IoError }
 {
+    if a.kind is .Symlink || b.kind is .Symlink { return .Some(diff_links(o, a, b, mut out)?) }
+    let shows_all = o.shows_all()
     let same = same_file(a, b)
+    let exact = o.rules.is_exact() && !o.skips.any() && !o.strip_cr
     let sizes_differ = a.info is .Some(x) && b.info is .Some(y) && x.kind is std.sys.FileKind.File
         && y.kind is std.sys.FileKind.File && x.len != y.len && x.len > 0 && y.len > 0
-    if !same && o.brief && sizes_differ {
+    if !same && o.brief && exact && sizes_differ {
         push_verdict(mut out, o, "Files ", a, b, " differ\n")
         return .Some(DIFFERENT)
     }
-    if !same {
+    let status = SAME
+    if !same || shows_all {
+        // Changes held back have to fit in memory, and a page is made of all of them.
+        if out.held && o.paginate { return .None }
         let a_info = a.info
         let b_info = b.info
-        let .Some(maps) = read_pair(a, b, mut a_info, mut b_info, mut out) else { return .Some(TROUBLE) }
+        let bytes_only = o.brief && exact
+        let equal: Option<bool> = .None
+        let .Some(maps) = read_pair(a, b, bytes_only, o.text, mut a_info, mut b_info, mut equal, mut out) else { return .Some(TROUBLE) }
         let (old, new) = move maps
         defer close_map(move old)
         defer close_map(move new)
         let x = old.view_of()
         let y = new.view_of()
-        if o.brief {
-            same = std.bytes.eq(x, y)
-            if !same { push_verdict(mut out, o, "Files ", a, b, " differ\n") }
-        } else if !o.text && (is_binary(x) || is_binary(y)) {
-            same = std.bytes.eq(x, y)
-            if !same { push_verdict(mut out, o, "Binary files ", a, b, " differ\n") }
-        } else {
-            let context = if o.format is .Unified { o.context } else { 0 }
-            let s = compare(x, y, Search { method: o.method, horizon: std.num.max(o.horizon, context) })
-            same = s.is_empty()
-            if out.held && changed_bytes(s.old) + changed_bytes(s.new) > HOLD_LIMIT { return .None }
-            if !same {
-                if nested {
-                    out.buf.push_str("diff")
-                    out.buf.push_bytes(o.switches.view_of())
-                    out.buf.push_byte(' ')
-                    push_quoted(mut out.buf, o, a, 0)
-                    out.buf.push_byte(' ')
-                    push_quoted(mut out.buf, o, b, 1)
-                    out.buf.push_byte('\n')
-                }
-                if o.format is .Unified {
-                    push_title(o, a, a_info, 0, "--- ", mut out)
-                    push_title(o, b, b_info, 1, "+++ ", mut out)
-                    write_unified(x, y, s, o.context, mut out)?
-                } else {
-                    write_normal(x, y, s, mut out)?
-                }
+        if bytes_only || equal is .Some(_) || (!o.text && (is_binary(x) || is_binary(y))) {
+            if !(equal ?? std.bytes.eq(x, y)) {
+                status = DIFFERENT
+                push_verdict(mut out, o, if o.brief { "Files " } else { "Binary files " }, a, b, " differ\n")
             }
+        } else {
+            let x_made = if o.strip_cr { without_cr(x) } else { std.bytes.Bytes.new() }
+            let y_made = if o.strip_cr { without_cr(y) } else { std.bytes.Bytes.new() }
+            let pair = Pair { a, b, a_info, b_info, nested }
+            let .Some(found) = diff_texts(o, pair, made_or(x_made, x), made_or(y_made, y), mut out)? else { return .None }
+            status = found
         }
     }
-    if out.buf.len() >= OUT_LIMIT { out.flush()? }
-    if !same { return .Some(DIFFERENT) }
-    if o.report_same { push_verdict(mut out, o, "Files ", a, b, " are identical\n") }
-    .Some(SAME)
+    if out.buf.len() >= OUT_LIMIT && !out.held { out.flush()? }
+    if status == SAME && o.report_same { push_verdict(mut out, o, "Files ", a, b, " are identical\n") }
+    .Some(status)
 }
+
+/// Whether the output shows equal files too.
+pub fn Options.shows_all(o: Options) -> bool { !o.brief && ((o.format is .Columns && !o.skip_common) || o.format is .Merged) }
+
+priv fn lacks_end(d: [u8]) -> bool { d.len > 0 && d[d.len - 1] != '\n' }

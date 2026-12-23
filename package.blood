@@ -1,7 +1,7 @@
 /// `bdiff`: a line differ in pure Blood. `std.os.Libc` is only used for system calls.
 Package {
     name: "bdiff"
-    version: "0.1.1"
+    version: "0.2.0"
     src: "src"
     entry: "bdiff.main"
     ffi: Ffi {}

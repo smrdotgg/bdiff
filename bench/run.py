@@ -75,7 +75,8 @@ def cpu_name():
 
 def version(path):
     r = subprocess.run([path, "--version"], capture_output=True, text=True)
-    return (r.stdout or r.stderr).splitlines()[0]
+    lines = (r.stdout or r.stderr).splitlines()
+    return next((l for l in lines if l.startswith("bdiff ")), lines[0])
 
 
 def is_fastest(r, row):

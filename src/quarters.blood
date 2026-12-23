@@ -65,7 +65,8 @@ priv fn Quarters.turn_bit(mut q: Quarters, mask: u64, x: u64) {
 priv fn next_words(old: simd<u32, 4>, hits: simd<u32, 4>, mut carried: simd<u32, 4>) -> simd<u32, 4> {
     let u = old & hits
     let sum = old + u + (carried >> 31)
-    carried = u | (old & ~sum)
+    // Since `u` is a part of `old`, this is `u | (old & ~sum)`, and ARM processors have it as one step.
+    carried = (u & sum) | (old & ~sum)
     sum | (old & ~hits)
 }
 

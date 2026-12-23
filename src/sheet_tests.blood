@@ -93,3 +93,24 @@ test "a sheet gets the same text as line by line" (seed: u64) {
         }
     }
 }
+
+test "a walk to the end of a hunk stops where single steps do" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..40u64 {
+        let old = some_lines(mut r, r.below(300), 20, true)
+        let (_, script) = some_changes(mut r, old, 2 + r.below(9))
+        let most = r.below(9)
+        let at = Walk {}
+        while at.step(script) is .Some(_) {
+            let quick = at
+            quick.skip_near(script, most)
+            loop {
+                let ahead = at
+                let .Some(c) = ahead.step(script) else { break }
+                if c.old.unchanged - at.unchanged > most { break }
+                at = ahead
+            }
+            assert quick == at
+        }
+    }
+}

@@ -153,6 +153,21 @@ priv fn Sheet.add(mut s: Sheet, d: [u8], from: u64, end: u64, sign: Sign) needs 
     }
 }
 
+/// `add` for `count` lines. The end of a single one is known.
+@inline
+priv fn Sheet.add_counted(mut s: Sheet, d: [u8], from: u64, bytes: u64, count: u64, sign: Sign) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if count != 1 || bytes > 64 || from + 64 > d.len {
+        s.add(d, from, from + bytes, sign)?
+        return
+    }
+    s.ask(66)?
+    let room = s.room.slice_mut(s.to, s.to + 66)
+    room[0] = sign.first
+    room[1] = sign.second
+    copy_64(mut room, sign.len, d, from)
+    s.to += sign.len + bytes
+}
+
 /// Adds one line of any length and gives the start of the next.
 @inline(never)
 priv fn Sheet.add_line(mut s: Sheet, d: [u8], at: u64, end: u64, sign: Sign) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -192,9 +207,10 @@ priv fn Sheet.put_number(mut s: Sheet, n: u64) {
     s.put(digits[at..20])
 }
 
-/// Adds the part that is in `slice` of the lines in `d[at..at + bytes]`, as `Slice.push_part` does.
-priv fn Sheet.add_part(mut s: Sheet, slice: Slice, d: [u8], at: u64, bytes: u64, before: u64, sign: Sign) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if slice.from == 0 && slice.to == std.u64.MAX { s.add(d, at, at + bytes, sign)? } else {
+/// Adds the part that is in `slice` of the `count` lines in `d[at..at + bytes]`, as `Slice.push_part` does.
+@inline
+priv fn Sheet.add_part(mut s: Sheet, slice: Slice, d: [u8], at: u64, bytes: u64, count: u64, before: u64, sign: Sign) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if slice.from == 0 && slice.to == std.u64.MAX { s.add_counted(d, at, bytes, count, sign)? } else {
         s.add(d, line_from(d, at, bytes, slice.from.saturating_sub(before)), line_from(d, at, bytes, slice.to.saturating_sub(before)), sign)?
     }
 }
@@ -221,12 +237,12 @@ priv fn Sheet.add_normal(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.Std
             s.put_range(c.new_line, c.new.count)
             s.put_byte('\n')
         }
-        s.add_part(slice, j.a, c.old.at, c.old.bytes, 0, less)?
+        s.add_part(slice, j.a, c.old.at, c.old.bytes, c.old.count, 0, less)?
         if c.old.count > 0 && c.new.count > 0 && slice.from <= c.old.bytes && c.old.bytes < slice.to {
             s.ask(4)?
             s.put("---\n")
         }
-        s.add_part(slice, j.b, c.new.at, c.new.bytes, c.old.bytes, more)?
+        s.add_part(slice, j.b, c.new.at, c.new.bytes, c.new.count, c.old.bytes, more)?
     }
 }
 
@@ -243,15 +259,19 @@ priv fn Sheet.add_unified(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.St
     let same = j.o.look.blank_mark().sign()
     let minus = j.o.look.mark("-", false).sign()
     let plus = j.o.look.mark("+", false).sign()
-    let at = slice.at
+    let before = slice.at
+    let at = before
+    let ahead = at.step(j.script)
     for _ in 0..slice.changes {
-        let before = at
-        let .Some(c) = at.step(j.script) else { return }
-        let from = before.end
+        let .Some(c) = ahead else { return }
+        let behind = at
+        ahead = at.step(j.script)
+        let (from, between) = (before.end, c.old.unchanged - before.unchanged)
         if j.starts_hunk(before, c) {
             from = c.old.at
+            between = 0
             if slice.from == 0 {
-                let h = hunk_start(j, before, c, at)
+                let h = hunk_start(j, before, c, behind)
                 s.ask(120)?
                 s.put("@@ -")
                 s.put_unified_range(h.old_line, h.old_lines)
@@ -262,14 +282,14 @@ priv fn Sheet.add_unified(mut s: Sheet, j: Job, slice: Slice) needs { std.sys.St
             }
         }
         let gap = c.old.at - from
-        s.add_part(slice, j.a, from, gap, 0, same)?
-        s.add_part(slice, j.a, c.old.at, c.old.bytes, gap, minus)?
-        s.add_part(slice, j.b, c.new.at, c.new.bytes, gap + c.old.bytes, plus)?
+        s.add_part(slice, j.a, from, gap, between, 0, same)?
+        s.add_part(slice, j.a, c.old.at, c.old.bytes, c.old.count, gap, minus)?
+        s.add_part(slice, j.b, c.new.at, c.new.bytes, c.new.count, gap + c.old.bytes, plus)?
+        before = behind
         if slice.to < std.u64.MAX { continue }
-        let ahead = at
-        if ahead.step(j.script) is .Some(next) { if !j.starts_hunk(at, next) { continue } }
-        let (_, end) = lines_after(j, c)
-        s.add(j.a, at.end, end, same)?
+        if ahead is .Some(next) { if !j.starts_hunk(behind, next) { continue } }
+        let (_, end) = lines_after(j, behind)
+        s.add(j.a, behind.end, end, same)?
     }
 }
 

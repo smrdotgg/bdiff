@@ -38,6 +38,7 @@ pub struct Walk {
 
 /// The change at the cursor. Where only one file changes, both hold the same bytes between changes,
 /// so the position in one gives the position in the other.
+@inline
 pub fn Walk.step(mut at: Walk, script: Script) -> Option<Change> {
     let old = script.old.view_of()
     let new = script.new.view_of()
@@ -61,6 +62,38 @@ pub fn Walk.step(mut at: Walk, script: Script) -> Option<Change> {
         end: r.at + r.bytes, unchanged: r.unchanged,
     }
     .Some(found)
+}
+
+/// Goes on behind the last change that has at most `most` unchanged lines between it and the one before.
+pub fn Walk.skip_near(mut at: Walk, script: Script, most: u64) {
+    let (old, new) = (script.old.view_of(), script.new.view_of())
+    let (i, j) = (at.i, at.j)
+    let (gone, added) = (at.old_lines, at.new_lines)
+    let (gone_bytes, added_bytes) = (at.old_bytes, at.new_bytes)
+    let last = at.unchanged
+    while i < old.len || j < new.len {
+        let x = if i < old.len { old[i].unchanged } else { std.u64.MAX }
+        let y = if j < new.len { new[j].unchanged } else { std.u64.MAX }
+        let next = std.num.min(x, y)
+        if next - last > most { break }
+        if x == next {
+            gone += old[i].count
+            gone_bytes += old[i].bytes
+            i += 1
+        }
+        if y == next {
+            added += new[j].count
+            added_bytes += new[j].bytes
+            j += 1
+        }
+        last = next
+    }
+    if i == at.i && j == at.j { return }
+    let end = if i > at.i && old[i - 1].unchanged == last { old[i - 1].at + old[i - 1].bytes } else {
+        // Between changes both files hold the same bytes.
+        new[j - 1].at + gone_bytes - (added_bytes - new[j - 1].bytes)
+    }
+    at = Walk { i, j, old_bytes: gone_bytes, new_bytes: added_bytes, old_lines: gone, new_lines: added, end, unchanged: last }
 }
 
 pub fn Walk.is_at(at: Walk, other: Walk) -> bool { at.i == other.i && at.j == other.j }
@@ -318,19 +351,23 @@ pub fn write_unified_slice(j: Job, slice: Slice, mut out: Out) needs { std.sys.S
         if slice.to < std.u64.MAX { continue }
         let ahead = at
         if ahead.step(j.script) is .Some(next) { if !j.starts_hunk(at, next) { continue } }
-        let (_, end) = lines_after(j, c)
+        let (_, end) = lines_after(j, at)
         push_lines(mut out, j.o, j.a, at.end, end - at.end, same, "")?
     }
 }
 
 /// Whether the change `c`, which comes after `before`, starts a hunk.
 pub fn Job.starts_hunk(j: Job, before: Walk, c: Change) -> bool {
-    before.i + before.j == 0 || c.old.unchanged - before.unchanged > std.num.min(j.o.context, std.u64.MAX / 2) * 2
+    before.i + before.j == 0 || c.old.unchanged - before.unchanged > j.o.hunk_gap()
 }
 
-/// The number of context lines after the last change of a hunk and their end in the old file.
-pub fn lines_after(j: Job, c: Change) -> (u64, u64) {
-    let (to, new_to) = (c.old.at + c.old.bytes, c.new.at + c.new.bytes)
+/// The most unchanged lines between two changes of a hunk.
+pub fn Options.hunk_gap(o: Options) -> u64 { std.num.min(o.context, std.u64.MAX / 2) * 2 }
+
+/// The number of context lines after the last change of a hunk, which `at` is behind, and their end in the old
+/// file.
+pub fn lines_after(j: Job, at: Walk) -> (u64, u64) {
+    let (to, new_to) = (at.end, at.end - at.old_bytes + at.new_bytes)
     let after: u64 = 0
     while after < j.o.context && to < j.a.len && new_to < j.b.len {
         to = next_line(j.a, to, j.a.len)
@@ -353,21 +390,16 @@ pub struct HunkStart {
 /// The start of the hunk whose first change is `c`. The walk is at `before` ahead of that change and at `at`
 /// behind it.
 pub fn hunk_start(j: Job, before: Walk, c: Change, at: Walk) -> HunkStart {
-    let last = c
-    let ahead = at
-    loop {
-        let here = ahead
-        let .Some(next) = ahead.step(j.script) else { break }
-        if j.starts_hunk(here, next) { break }
-        last = next
-    }
+    let last = at
+    last.skip_near(j.script, j.o.hunk_gap())
     let lines = std.num.min(j.o.context, c.old.unchanged - before.unchanged)
     let from = c.old.at
     for _ in 0..lines { from = prev_line(j.a, from, 0) }
     let (after, _) = lines_after(j, last)
+    let (old_line, new_line) = (c.old_line - lines, c.new_line - lines)
     HunkStart {
-        old_line: c.old_line - lines, old_lines: last.old_line + last.old.count + after - (c.old_line - lines),
-        new_line: c.new_line - lines, new_lines: last.new_line + last.new.count + after - (c.new_line - lines), from,
+        old_line, old_lines: last.unchanged + last.old_lines + after - old_line,
+        new_line, new_lines: last.unchanged + last.new_lines + after - new_line, from,
     }
 }
 

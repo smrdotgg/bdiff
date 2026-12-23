@@ -7,11 +7,12 @@ The programs take turns, each with a few runs in a row, because the processor ne
 up after a pause or a program that uses one core. Each row shows the fastest run. The number of changed lines
 shows whether a program is fast only because its diff is longer. "Memory" is what the program
 allocates; the peak also counts pages of the input files that it maps, which the system can drop.
+All programs start outside a repository, because git does more work in one.
 """
 import argparse, json, os, platform, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parent
 C = ROOT / "corpus"
 SQLITE = "sqlite/sqlite-amalgamation-{}/sqlite3.c"
 CASES = {
@@ -129,8 +130,10 @@ def main():
     programs |= {n: os.path.abspath(path) for n, path in (spec.split("=", 1) for spec in o.tool)}
     git = ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-renames"]
     in_memory = "/dev/shm" if os.path.isdir("/dev/shm") else None  # some programs stop early on /dev/null
+    if o.report: o.report = o.report.absolute()
     results = {}
     with tempfile.TemporaryDirectory(dir=in_memory) as tmp:
+        os.chdir(tmp)
         out = tmp + "/out"
         for case in cases:
             old, new = (str(C / x) for x in CASES[case][:2])
@@ -157,6 +160,7 @@ def main():
                 own = "" if r["own"] is None else f"{r['own'] / MEGABYTE:8.1f} MB own"
                 print(f"  {name:18} {r['wall'] * 1000:9.1f} ms {r['cpu'] * 1000:9.1f} cpu {own} {r['peak'] / MEGABYTE:8.1f} MB peak"
                       f" {r['lines']:9} lines  {r['wall'] / best['bdiff']['wall']:6.2f}x", flush=True)
+        os.chdir(ROOT)
     if o.report:
         info = {"cpu": cpu_name(), "system": f"{platform.system()} {platform.machine()}", "runs": o.runs,
                 "versions": {n: version(path) for n, path in programs.items()}}

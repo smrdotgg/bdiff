@@ -73,8 +73,10 @@ priv fn silent() -> Out { Out { buf: std.bytes.Bytes.new(), errors: std.bytes.By
 test "a sheet gets the same text as line by line" (seed: u64) {
     let r = std.rand.seeded(seed)
     provide { std.sys.Stdio.Capture } {
-        for round in 0..60u64 {
-            let old = some_lines(mut r, r.below(400), 1 + r.below(90), round % 3 > 0)
+        for round in 0..90u64 {
+            // Long lines, too: the ends of a few of them are further ahead than is looked at once.
+            let long = round % 3 == 1
+            let old = some_lines(mut r, r.below(if long { 60 } else { 400 }), 1 + r.below(if long { 3000 } else { 90 }), round % 4 > 0)
             let (new, script) = some_changes(mut r, old, 1 + r.below(12))
             let o = Options { context: r.below(5), look: Look { initial_tab: round % 5 == 0 } }
             let j = Job { o, a: old.view_of(), b: new.view_of(), script }

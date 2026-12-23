@@ -212,7 +212,7 @@ priv fn Feed.find(mut f: Feed, d: [u8], place: u64, span: u64, n: u64) -> bool {
         let ends = f.ends.view_of_mut()
         f.count = find_ends(d, place, place, to, mut ends)
         if f.count >= n || to == d.len || f.span == FEED_MOST { break }
-        f.span *= 2
+        f.span = std.num.min(2 * f.span, FEED_MOST)
     }
     while f.count > 0 && place + f.ends[f.count - 1].to_u64() + 64 > d.len { f.count -= 1 }
     f.count >= n

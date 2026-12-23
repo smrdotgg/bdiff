@@ -1,0 +1,257 @@
+namespace bdiff
+
+/// Bytes held back before a write.
+priv const OUT_LIMIT: u64 = 131_072
+
+/// Buffered standard output.
+pub struct Out {
+    pub buf: std.bytes.Bytes
+    pub color: bool
+}
+
+pub fn Out.new(color: bool) -> Out { Out { buf: std.bytes.Bytes.with_capacity(OUT_LIMIT + 4096), color } }
+
+pub fn Out.flush(mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.buf.len() > 0 {
+        std.sys.Stdio.write_out(out.buf.view_of())?
+        out.buf.clear()
+    }
+}
+
+priv const RED: str = "\u{1b}[31m"
+priv const GREEN: str = "\u{1b}[32m"
+priv const CYAN: str = "\u{1b}[36m"
+priv const BOLD: str = "\u{1b}[1m"
+priv const PLAIN: str = "\u{1b}[0m"
+
+/// Appends a file name the way GNU diff writes one: as a C string when it holds a space, a quote
+/// or anything unprintable.
+pub fn push_name(mut out: std.bytes.Bytes, name: [u8]) {
+    let plain = !name.any({ c => c <= ' ' || c >= 127 || c == '"' || c == '\\' })
+    if plain {
+        out.push_bytes(name)
+        return
+    }
+    out.push_byte('"')
+    for c in name {
+        match c {
+            '"' | '\\' => {
+                out.push_byte('\\')
+                out.push_byte(c)
+            },
+            7 => out.push_str("\\a"),
+            8 => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            11 => out.push_str("\\v"),
+            12 => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            _ if c < ' ' || c >= 127 => {
+                out.push_byte('\\')
+                out.push_byte('0' + (c >> 6))
+                out.push_byte('0' + ((c >> 3) & 7))
+                out.push_byte('0' + (c & 7))
+            },
+            _ => out.push_byte(c),
+        }
+    }
+    out.push_byte('"')
+}
+
+priv const SHELL_SPECIAL: [u8; 22] = b"!\"$&'()*;<=>?[\\^`|~#{}"
+
+/// Appends an argument as a shell would need it typed.
+pub fn push_shell_word(mut out: std.bytes.Bytes, word: [u8]) {
+    let special = word.any({ c => c <= ' ' || SHELL_SPECIAL.any({ s => s == c }) })
+    if !special && word.len > 0 {
+        out.push_bytes(word)
+        return
+    }
+    out.push_byte('\'')
+    for c in word { if c == '\'' { out.push_str("'\\''") } else { out.push_byte(c) } }
+    out.push_byte('\'')
+}
+
+/// Writes the lines of `d[from..from + bytes]`, each after `mark`.
+priv fn push_lines(mut out: Out, d: [u8], from: u64, bytes: u64, mark: str, color: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let at = from
+    let end = from + bytes
+    let paint = out.color && color.len() > 0
+    while at < end {
+        let next = next_line(d, at, end)
+        let ended = d[next - 1] == '\n'
+        if paint { out.buf.push_str(color) }
+        out.buf.push_str(mark)
+        if paint {
+            out.buf.push_bytes(d[at..if ended { next - 1 } else { next }])
+            out.buf.push_str(PLAIN)
+            if ended { out.buf.push_byte('\n') }
+        } else {
+            out.buf.push_bytes(d[at..next])
+        }
+        if !ended { out.buf.push_str("\n\\ No newline at end of file\n") }
+        at = next
+        if out.buf.len() >= OUT_LIMIT { out.flush()? }
+    }
+}
+
+/// One change: what the old file loses and the new file gains at the same place. A side without
+/// lines keeps its position with a count of zero.
+@derive(Copy)
+priv struct Change { old: Run, new: Run }
+
+/// Walks a script change by change.
+priv struct Changes {
+    script: view Script
+    i: u64 = 0
+    j: u64 = 0
+    /// Bytes and lines the changes so far removed from the old file and added to the new one.
+    old_bytes: u64 = 0
+    new_bytes: u64 = 0
+    old_lines: u64 = 0
+    new_lines: u64 = 0
+}
+
+/// The change at the cursor. Both files hold the same bytes between changes, so the position in one
+/// gives the position in the other.
+priv fn Changes.next(mut c: Changes) -> Option<Change> {
+    let old = c.script.old.view_of()
+    let new = c.script.new.view_of()
+    let has_old = c.i < old.len
+    let has_new = c.j < new.len
+    if !has_old && !has_new { return .None }
+    let use_old = has_old && (!has_new || old[c.i].unchanged <= new[c.j].unchanged)
+    let use_new = has_new && (!has_old || new[c.j].unchanged <= old[c.i].unchanged)
+    let r = if use_old { old[c.i] } else {
+        let n = new[c.j]
+        Run { unchanged: n.unchanged, line: n.unchanged + c.old_lines, count: 0, at: n.at - c.new_bytes + c.old_bytes, bytes: 0 }
+    }
+    let s = if use_new { new[c.j] } else {
+        Run { unchanged: r.unchanged, line: r.unchanged + c.new_lines, count: 0, at: r.at - c.old_bytes + c.new_bytes, bytes: 0 }
+    }
+    if use_old { c.i += 1 }
+    if use_new { c.j += 1 }
+    c.old_bytes += r.bytes
+    c.new_bytes += s.bytes
+    c.old_lines += r.count
+    c.new_lines += s.count
+    .Some(Change { old: r, new: s })
+}
+
+/// `first,last` in the normal format, or the line before an empty range.
+priv fn push_normal_range(mut buf: std.bytes.Bytes, r: Run) {
+    if r.count == 0 {
+        buf.push_u64(r.line)
+        return
+    }
+    buf.push_u64(r.line + 1)
+    if r.count > 1 {
+        buf.push_byte(',')
+        buf.push_u64(r.line + r.count)
+    }
+}
+
+pub fn write_normal(a: [u8], b: [u8], s: Script, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let changes = Changes { script: s }
+    while changes.next() is .Some(c) {
+        if out.color { out.buf.push_str(CYAN) }
+        push_normal_range(mut out.buf, c.old)
+        out.buf.push_byte(if c.old.count == 0 { 'a' } else if c.new.count == 0 { 'd' } else { 'c' })
+        push_normal_range(mut out.buf, c.new)
+        if out.color { out.buf.push_str(PLAIN) }
+        out.buf.push_byte('\n')
+        push_lines(mut out, a, c.old.at, c.old.bytes, "< ", RED)?
+        if c.old.count > 0 && c.new.count > 0 { out.buf.push_str("---\n") }
+        push_lines(mut out, b, c.new.at, c.new.bytes, "> ", GREEN)?
+    }
+}
+
+/// `first,count` in the unified format. The count is left out when it is one.
+priv fn push_unified_range(mut buf: std.bytes.Bytes, first: u64, count: u64) {
+    buf.push_u64(if count == 0 { first } else { first + 1 })
+    if count != 1 {
+        buf.push_byte(',')
+        buf.push_u64(count)
+    }
+}
+
+pub fn write_unified(a: [u8], b: [u8], s: Script, context: u64, mut out: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let changes = Changes { script: s }
+    let hunk: Vec<Change> = []
+    let ahead = changes.next()
+    while ahead is .Some(first) {
+        hunk.clear()
+        hunk.push(first)
+        let last = first
+        loop {
+            ahead = changes.next()
+            let .Some(c) = ahead else { break }
+            if c.old.unchanged - last.old.unchanged > std.num.min(context, std.u64.MAX / 2) * 2 { break }
+            hunk.push(c)
+            last = c
+        }
+        let from = first.old.at
+        let before: u64 = 0
+        while before < context && from > 0 {
+            from = prev_line(a, from, 0)
+            before += 1
+        }
+        let to = last.old.at + last.old.bytes
+        let after: u64 = 0
+        while after < context && to < a.len {
+            to = next_line(a, to, a.len)
+            after += 1
+        }
+        let old_lines = last.old.line + last.old.count + after - (first.old.line - before)
+        let new_lines = last.new.line + last.new.count + after - (first.new.line - before)
+        if out.color { out.buf.push_str(CYAN) }
+        out.buf.push_str("@@ -")
+        push_unified_range(mut out.buf, first.old.line - before, old_lines)
+        out.buf.push_str(" +")
+        push_unified_range(mut out.buf, first.new.line - before, new_lines)
+        out.buf.push_str(" @@")
+        if out.color { out.buf.push_str(PLAIN) }
+        out.buf.push_byte('\n')
+        let at = from
+        for c in hunk {
+            push_lines(mut out, a, at, c.old.at - at, " ", "")?
+            push_lines(mut out, a, c.old.at, c.old.bytes, "-", RED)?
+            push_lines(mut out, b, c.new.at, c.new.bytes, "+", GREEN)?
+            at = c.old.at + c.old.bytes
+        }
+        push_lines(mut out, a, at, to - at, " ", "")?
+    }
+}
+
+/// Appends `2026-12-23 09:41:05.123456789 +0000` in the local time zone.
+priv fn push_time(mut buf: std.bytes.Bytes, t: std.time.Timestamp) needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(t) ?? 0
+    let when = std.time.at_offset(t, offset)
+    push_padded(mut buf, when.date.year.to_u64(), 4)
+    buf.push_byte('-')
+    push_padded(mut buf, when.date.month.to_u64(), 2)
+    buf.push_byte('-')
+    push_padded(mut buf, when.date.day.to_u64(), 2)
+    buf.push_byte(' ')
+    push_padded(mut buf, when.time.hour.to_u64(), 2)
+    buf.push_byte(':')
+    push_padded(mut buf, when.time.minute.to_u64(), 2)
+    buf.push_byte(':')
+    push_padded(mut buf, when.time.second.to_u64(), 2)
+    buf.push_byte('.')
+    push_padded(mut buf, when.time.nano.to_u64(), 9)
+    buf.push_str(if offset < 0 { " -" } else { " +" })
+    let minutes = (if offset < 0 { 0 - offset } else { offset }).to_u64() / 60
+    push_padded(mut buf, minutes / 60 * 100 + minutes % 60, 4)
+}
+
+priv fn push_padded(mut buf: std.bytes.Bytes, n: u64, width: u64) {
+    let least: u64 = 10
+    for _ in 1..width {
+        if n < least { buf.push_byte('0') }
+        least *= 10
+    }
+    buf.push_u64(n)
+}

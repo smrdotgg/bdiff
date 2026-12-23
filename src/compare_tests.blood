@@ -1,0 +1,117 @@
+namespace bdiff
+
+/// Rebuilds the new file from the old one and `s`, checking each run's place on the way.
+priv fn rebuild(a: [u8], b: [u8], s: Script) -> Vec<u8> needs { std.test.Asserts } {
+    let out: Vec<u8> = []
+    let (at, line_x, line_y, unchanged): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (i, j): (u64, u64) = (0, 0)
+    while i < s.old.len() || j < s.new.len() {
+        let u = std.num.min(
+            if i < s.old.len() { s.old[i].unchanged } else { std.u64.MAX },
+            if j < s.new.len() { s.new[j].unchanged } else { std.u64.MAX },
+        )
+        while unchanged < u {
+            let end = next_line(a, at, a.len)
+            for c in a[at..end] { out.push(c) }
+            at = end
+            unchanged += 1
+            line_x += 1
+            line_y += 1
+        }
+        if i < s.old.len() && s.old[i].unchanged == u {
+            let r = s.old[i]
+            assert r.at == at && r.line == line_x && r.count > 0
+            assert count_newlines(a, r.at, r.at + r.bytes) + (if a[r.at + r.bytes - 1] == '\n' { 0 } else { 1 }) == r.count
+            at += r.bytes
+            line_x += r.count
+            i += 1
+        }
+        if j < s.new.len() && s.new[j].unchanged == u {
+            let r = s.new[j]
+            assert r.at == out.len() && r.line == line_y && r.count > 0
+            assert count_newlines(b, r.at, r.at + r.bytes) + (if b[r.at + r.bytes - 1] == '\n' { 0 } else { 1 }) == r.count
+            for c in b[r.at..r.at + r.bytes] { out.push(c) }
+            line_y += r.count
+            j += 1
+        }
+    }
+    for c in a[at..a.len] { out.push(c) }
+    out
+}
+
+/// A text of `lines` lines drawn from `kinds` different ones, some ending without a newline.
+priv fn random_text(mut r: std.rand.Rng, lines: u64, kinds: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..lines {
+        let k = r.below(kinds)
+        if k > 0 { out.push_str("line $k") }
+        out.push_byte('\n')
+    }
+    if r.below(4) == 0 { out.push_str("tail") }
+    out.into_vec()
+}
+
+/// `d` with about one line in `every` dropped, replaced or repeated.
+priv fn edit_text(mut r: std.rand.Rng, d: [u8], every: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len {
+        let end = next_line(d, at, d.len)
+        match r.below(every * 3) {
+            0 => {},
+            1 => out.push_str("fresh ${r.below(1000)}\n"),
+            2 => {
+                out.push_bytes(d[at..end])
+                out.push_bytes(d[at..end])
+            },
+            _ => out.push_bytes(d[at..end]),
+        }
+        at = end
+    }
+    out.into_vec()
+}
+
+priv fn assert_rebuilds(a: [u8], b: [u8]) needs { std.test.Asserts } {
+    for method in [Method.Myers, Method.Minimal, Method.Patience, Method.Histogram] {
+        let s = compare(a, b, Search { method })
+        assert rebuild(a, b, s).view_of().eq(b)
+        assert s.is_empty() == a.eq(b)
+    }
+}
+
+test "every script rebuilds the new file" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for round in 0..60u64 {
+        let kinds = [2u64, 6, 50, 100000][round % 4]
+        let n = r.below(if round % 6 == 0 { 3000 } else { 120 })
+        let a = random_text(mut r, n, kinds)
+        let every = 1 + r.below(60)
+        assert_rebuilds(a, edit_text(mut r, a, every))
+        assert_rebuilds(a, random_text(mut r, r.below(100), kinds))
+    }
+}
+
+test "empty files and missing newlines" {
+    let texts: Vec<str> = ["", "a", "a\n", "a\n\n", "\n", "\n\n", "b\na", "b\na\n", "a\nb", "a\na\na\n", "\na", "a\n\nb\n"]
+    for a in texts { for b in texts { assert_rebuilds(a, b) } }
+}
+
+test "a change slides down to the end of its block" {
+    let a = "one\n}\ntwo\n}\n"
+    let b = "one\n}\nnew\n}\ntwo\n}\n"
+    let s = compare(a, b, Search {})
+    assert s.old.len() == 0 && s.new.len() == 1
+    assert s.new[0].line == 2 && s.new[0].count == 2
+}
+
+test "Minimal is never longer than the others" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for round in 0..20u64 {
+        let a = random_text(mut r, 400, 3 + round * 5)
+        let b = edit_text(mut r, a, 2 + round)
+        let least = changed_lines(compare(a, b, Search { method: .Minimal }).new)
+        for method in [Method.Myers, Method.Patience, Method.Histogram] {
+            assert changed_lines(compare(a, b, Search { method }).new) >= least
+        }
+    }
+}

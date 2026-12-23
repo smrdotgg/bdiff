@@ -1,0 +1,71 @@
+namespace bdiff
+
+/// First window the hashed search tries. Its hash table fits in the L2 cache.
+priv const WINDOW: u64 = 1_048_576
+/// Windows grow no further than this, which keeps offsets inside 32 bits.
+priv const WINDOW_MAX: u64 = 4_026_531_840
+
+/// What `compare` may trade for speed or shape.
+@derive(Copy)
+pub struct Search {
+    pub method: Method = .Myers
+    /// Lines of the common start and end that a change may slide over.
+    pub horizon: u64 = 3
+}
+
+/// Finds the lines to delete from `a` and add from `b` to turn one into the other.
+pub fn compare(a: [u8], b: [u8], how: Search) -> Script {
+    let script = Script.new()
+    let head = match_lines(a, 0, a.len, b, 0, b.len)
+    if head.bytes == a.len && head.bytes == b.len { return script }
+    let tail = match_tail(a, head.bytes, b, head.bytes)
+    let t = Texts { a, b, a_end: a.len - tail, b_end: b.len - tail }
+    let from = Place { x: head.bytes, y: head.bytes, line_x: head.lines, line_y: head.lines, unchanged: head.lines }
+    if how.method is .Myers {
+        search_nearby(t, how.method, mut script, mut from)
+    } else {
+        search_everything(t, how.method, mut script, mut from)
+    }
+    let lo = head.bytes
+    let a_hi = t.a_end
+    let b_hi = t.b_end
+    for _ in 0..how.horizon {
+        if lo == 0 && a_hi == a.len && b_hi == b.len { break }
+        if lo > 0 { lo = prev_line(a, lo, 0) }
+        if a_hi < a.len { a_hi = next_line(a, a_hi, a.len) }
+        if b_hi < b.len { b_hi = next_line(b, b_hi, b.len) }
+    }
+    slide(a, mut script.old, script.new, lo, a_hi)
+    slide(b, mut script.new, script.old, lo, b_hi)
+    script
+}
+
+/// Settles the files piece by piece: straight over the bytes while they stay close, and through a
+/// window of hashed lines where they do not. Memory follows the size of the largest rewrite
+/// rather than the size of the files.
+priv fn search_nearby(t: Texts, method: Method, mut script: Script, mut from: Place) {
+    let trail = Trail.new()
+    let window = Window.new()
+    let size = WINDOW
+    loop {
+        let left = t.a_end - from.x + t.b_end - from.y
+        let budget = std.num.min(8192, 64 + left / 32)
+        match search_direct(t, mut trail, mut script, mut from, budget, true) {
+            .End => return,
+            .Anchor => continue,
+            .TooFar => {},
+        }
+        while !search_window(t, mut window, mut script, mut from, size, method, size == WINDOW_MAX) {
+            size = std.num.min(size * 4, WINDOW_MAX)
+        }
+        if from.x == t.a_end && from.y == t.b_end { return }
+    }
+}
+
+/// Compares all lines at once, so that no choice depends on where a window ended.
+priv fn search_everything(t: Texts, method: Method, mut script: Script, mut from: Place) {
+    let window = Window.new()
+    while from.x < t.a_end || from.y < t.b_end {
+        let _ = search_window(t, mut window, mut script, mut from, WINDOW_MAX, method, true)
+    }
+}

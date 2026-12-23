@@ -1,0 +1,60 @@
+namespace bdiff
+
+/// Changed lines in one file. `unchanged` counts the lines before them that both files share,
+/// so a deletion and an insertion with equal `unchanged` are one change.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub unchanged: u64
+    pub line: u64
+    pub count: u64
+    pub at: u64
+    pub bytes: u64
+}
+
+/// Every difference between two files, in order: lines only in the old one and lines only in the
+/// new one.
+pub struct Script {
+    pub old: Vec<Run>
+    pub new: Vec<Run>
+}
+
+pub fn Script.new() -> Script { Script { old: [], new: [] } }
+
+pub fn Script.is_empty(s: Script) -> bool { s.old.len() == 0 && s.new.len() == 0 }
+
+/// Adds a run, joining it to the one it continues.
+priv fn add_run(mut runs: Vec<Run>, r: Run) {
+    if r.count == 0 { return }
+    let n = runs.len()
+    if n > 0 && runs[n - 1].unchanged == r.unchanged {
+        runs[n - 1].count += r.count
+        runs[n - 1].bytes += r.bytes
+        return
+    }
+    runs.push(r)
+}
+
+/// Lines in `runs`.
+pub fn changed_lines(runs: Vec<Run>) -> u64 {
+    let n: u64 = 0
+    for r in runs { n += r.count }
+    n
+}
+
+/// Where the search stands: two line starts and the lines behind each.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub x: u64
+    pub y: u64
+    pub line_x: u64
+    pub line_y: u64
+    pub unchanged: u64
+}
+
+/// The two texts and the byte ranges still to be compared.
+pub struct Texts {
+    pub a: view [u8]
+    pub b: view [u8]
+    pub a_end: u64
+    pub b_end: u64
+}

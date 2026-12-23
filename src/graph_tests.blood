@@ -1,0 +1,97 @@
+namespace bdiff
+
+/// Length of the longest common subsequence, by the textbook table.
+priv fn slow_lcs(xs: [u32], ys: [u32]) -> u64 {
+    let row: Vec<u64> = Vec.filled(ys.len + 1, 0)
+    for x in xs {
+        let corner: u64 = 0
+        for j in 0..ys.len {
+            let above = row[j + 1]
+            row[j + 1] = if x == ys[j] { corner + 1 } else { std.num.max(above, row[j]) }
+            corner = above
+        }
+    }
+    row[ys.len]
+}
+
+/// Lines `g` kept, after checking that its matches are equal, in order and joined up.
+priv fn checked_length(g: Graph, xs: [u32], ys: [u32]) -> u64 needs { std.test.Asserts } {
+    let (x, y): (u64, u64) = (0, 0)
+    let total: u64 = 0
+    for m in g.matches {
+        assert m.x >= x && m.y >= y && m.len > 0
+        assert total == 0 || m.x > x || m.y > y
+        assert xs[m.x..m.x + m.len].eq(ys[m.y..m.y + m.len])
+        x = m.x + m.len
+        y = m.y + m.len
+        total += m.len
+    }
+    assert x <= xs.len && y <= ys.len
+    total
+}
+
+priv fn random_ids(mut r: std.rand.Rng, n: u64, ids: u64) -> Vec<u32> {
+    [r.below(ids).to_u32() for _ in 0..n]
+}
+
+/// `xs` with some lines dropped, changed and added.
+priv fn edited(mut r: std.rand.Rng, xs: Vec<u32>, ids: u64, every: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in xs {
+        match r.below(every) {
+            0 => {},
+            1 => out.push(r.below(ids).to_u32()),
+            2 => {
+                out.push(x)
+                out.push(r.below(ids).to_u32())
+            },
+            _ => out.push(x),
+        }
+    }
+    out
+}
+
+test "Myers and Minimal find a longest common subsequence" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let g = Graph.new()
+    for round in 0..60u64 {
+        let ids = [2u64, 5, 40, 1000][round % 4]
+        let n = r.below(10 + 145 * (round % 3)) + 1
+        let xs = random_ids(mut r, n, ids)
+        let ys = if round % 2 == 0 { edited(mut r, xs, ids, 4 + r.below(30)) } else { let m = r.below(300) + 1; random_ids(mut r, m, ids) }
+        g.solve(xs, ys, ids, if round % 5 == 0 { .Minimal } else { .Myers })
+        assert checked_length(g, xs, ys) == slow_lcs(xs, ys)
+    }
+}
+
+test "Patience and Histogram keep equal lines in order" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let g = Graph.new()
+    for round in 0..60u64 {
+        let ids = [2u64, 5, 40, 1000][round % 4]
+        let n = r.below(300) + 1
+        let xs = random_ids(mut r, n, ids)
+        let ys = edited(mut r, xs, ids, 4 + r.below(30))
+        g.solve(xs, ys, ids, .Patience)
+        let _ = checked_length(g, xs, ys)
+        g.solve(xs, ys, ids, .Histogram)
+        let _ = checked_length(g, xs, ys)
+    }
+}
+
+test "the bit table agrees with the search in both widths" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let g = Graph.new()
+    for round in 0..30u64 {
+        let ids = [3u64, 30, 500][round % 3]
+        let n = r.below(260) + 1
+        let m = r.below(260) + 1
+        let xs = random_ids(mut r, n, ids)
+        let ys = random_ids(mut r, m, ids)
+        g.solve([], [], ids, .Myers)
+        widen(mut g.next_old, n, 0)
+        solve_bits(mut g, xs, ys, 0, n, 0, m)
+        while (try g.tasks.pop()).ok() is .Some(t) { add_match(mut g, t.x0, t.y0, t.x1 - t.x0) }
+        assert checked_length(g, xs, ys) == slow_lcs(xs, ys)
+    }
+}

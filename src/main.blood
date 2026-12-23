@@ -1,3 +1,259 @@
 namespace bdiff
 
-pub fn main() -> u8 { 0 }
+priv const SAME: u8 = 0
+priv const DIFFERENT: u8 = 1
+priv const TROUBLE: u8 = 2
+
+priv fn complain(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bdiff: $message") }
+
+priv fn complain_io(e: std.sys.IoError) needs { std.sys.Stdio } {
+    complain("${e.path}: ${e.kind.message()}")
+}
+
+/// Appends the label given for file `index`, or else its path.
+priv fn push_shown(mut buf: std.bytes.Bytes, o: Options, s: Side, index: u64) {
+    if o.labels.get_view(index) is .Some(label) { buf.push_bytes(label.view_of()) } else { buf.push_bytes(s.path.view_of()) }
+}
+
+/// Appends the same name quoted.
+priv fn push_quoted(mut buf: std.bytes.Bytes, o: Options, s: Side, index: u64) {
+    if o.labels.get_view(index) is .Some(label) { push_name(mut buf, label.view_of()) } else { push_name(mut buf, s.path.view_of()) }
+}
+
+/// Writes `Files a and b differ` and its relatives.
+priv fn push_verdict(mut out: Out, o: Options, before: str, a: Side, b: Side, after: str) {
+    out.buf.push_str(before)
+    push_shown(mut out.buf, o, a, 0)
+    out.buf.push_str(" and ")
+    push_shown(mut out.buf, o, b, 1)
+    out.buf.push_str(after)
+}
+
+/// The title of one file in the unified format: its label, or its name and time.
+priv fn push_title(o: Options, s: Side, index: u64, mark: str, mut out: Out) needs { std.sys.Clock } {
+    if out.color { out.buf.push_str(BOLD) }
+    out.buf.push_str(mark)
+    if o.labels.get_view(index) is .Some(label) {
+        out.buf.push_bytes(label.view_of())
+    } else {
+        push_name(mut out.buf, s.path.view_of())
+        out.buf.push_byte('\t')
+        let epoch = std.time.Timestamp { ns: 0 }
+        push_time(mut out.buf, if s.info is .Some(i) { i.modified } else if s.missing { epoch } else { std.sys.Clock.wall() })
+    }
+    if out.color { out.buf.push_str(PLAIN) }
+    out.buf.push_byte('\n')
+}
+
+/// Compares two files. `nested` puts the command line above the changes, as a recursive run does.
+priv fn diff_files(o: Options, a: Side, b: Side, nested: bool, mut out: Out) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    let same = same_file(a, b)
+    let sizes_differ = a.info is .Some(x) && b.info is .Some(y) && x.kind is std.sys.FileKind.File
+        && y.kind is std.sys.FileKind.File && x.len != y.len && x.len > 0 && y.len > 0
+    if !same && o.brief && sizes_differ {
+        push_verdict(mut out, o, "Files ", a, b, " differ\n")
+        return DIFFERENT
+    }
+    if !same {
+        let old = read_side(a)?
+        defer close_map(move old)
+        let new = read_side(b)?
+        defer close_map(move new)
+        let x = old.view_of()
+        let y = new.view_of()
+        if o.brief {
+            same = std.bytes.eq(x, y)
+            if !same { push_verdict(mut out, o, "Files ", a, b, " differ\n") }
+        } else if !o.text && (is_binary(x) || is_binary(y)) {
+            same = std.bytes.eq(x, y)
+            if !same { push_verdict(mut out, o, "Binary files ", a, b, " differ\n") }
+        } else {
+            let context = if o.format is .Unified { o.context } else { 0 }
+            let s = compare(x, y, Search { method: o.method, horizon: std.num.max(o.horizon, context) })
+            same = s.is_empty()
+            if !same {
+                if nested {
+                    out.buf.push_str("diff")
+                    out.buf.push_bytes(o.switches.view_of())
+                    out.buf.push_byte(' ')
+                    push_quoted(mut out.buf, o, a, 0)
+                    out.buf.push_byte(' ')
+                    push_quoted(mut out.buf, o, b, 1)
+                    out.buf.push_byte('\n')
+                }
+                if o.format is .Unified {
+                    push_title(o, a, 0, "--- ", mut out)
+                    push_title(o, b, 1, "+++ ", mut out)
+                    write_unified(x, y, s, o.context, mut out)?
+                } else {
+                    write_normal(x, y, s, mut out)?
+                }
+            }
+        }
+    }
+    if out.buf.len() >= OUT_LIMIT { out.flush()? }
+    if !same { return DIFFERENT }
+    if o.report_same { push_verdict(mut out, o, "Files ", a, b, " are identical\n") }
+    SAME
+}
+
+/// Compares two sides of any kind below the operands.
+priv fn diff_nested(o: Options, a: Side, b: Side, mut out: Out) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    let a_dir = a.is_dir() || (a.missing && b.is_dir())
+    let b_dir = b.is_dir() || (b.missing && a.is_dir())
+    if a_dir && b_dir {
+        if o.recursive { return diff_dirs(o, a, b, mut out)? }
+        push_verdict(mut out, o, "Common subdirectories: ", a, b, "\n")
+        return SAME
+    }
+    if a_dir != b_dir {
+        out.buf.push_str("File ")
+        push_shown(mut out.buf, o, a, 0)
+        out.buf.push_str(" is a ${describe(a)} while file ")
+        push_shown(mut out.buf, o, b, 1)
+        out.buf.push_str(" is a ${describe(b)}\n")
+        return DIFFERENT
+    }
+    diff_files(o, a, b, true, mut out)?
+}
+
+/// The names in a directory in byte order, or none for one that `-N` lets be absent.
+priv fn names_in(s: Side) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.missing { return [] }
+    let listing = std.sys.Fs.list_lossless(s.path.to_str_lossy())?
+    let names: Vec<Vec<u8>> = [std.bytes.of_str(e.name) for e in listing.entries]
+    for raw in listing.invalid { names.push(raw.clone()) }
+    names.sort()
+    names
+}
+
+/// Compares two directories name by name. Trouble with one entry is reported and does not stop
+/// the rest.
+priv fn diff_dirs(o: Options, a: Side, b: Side, mut out: Out) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    if same_file(a, b) { return SAME }
+    let old = names_in(a)?
+    let new = names_in(b)?
+    let status = SAME
+    let (i, j): (u64, u64) = (0, 0)
+    while i < old.len() || j < new.len() {
+        let order: Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { old[i].cmp(new[j]) }
+        let name = if order is .Greater { new[j].clone() } else { old[i].clone() }
+        if !(order is .Greater) { i += 1 }
+        if !(order is .Less) { j += 1 }
+        let found = try {
+            if !(order is .Equal) && !o.new_file {
+                out.buf.push_str("Only in ")
+                out.buf.push_bytes((if order is .Less { a } else { b }).path.view_of())
+                out.buf.push_str(": ")
+                out.buf.push_bytes(name)
+                out.buf.push_byte('\n')
+                DIFFERENT
+            } else {
+                match find_pair(a.path.join(name), b.path.join(name), order is .Greater, order is .Less) {
+                    .Some(pair) => diff_nested(o, pair.0, pair.1, mut out)?,
+                    .None => TROUBLE,
+                }
+            }
+        } catch {
+            e => {
+                if e.path == "<stdout>" { fail e }
+                complain_io(e)
+                TROUBLE
+            },
+        }
+        status = std.num.max(status, found)
+    }
+    status
+}
+
+/// Looks up both sides. Each one that cannot be read is reported, and then there is no pair.
+priv fn find_pair(a: std.path.OsPath, b: std.path.OsPath, a_may_miss: bool, b_may_miss: bool) -> Option<(Side, Side)>
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let x = try find_side(a, a_may_miss)
+    let y = try find_side(b, b_may_miss)
+    if x is .Err(e) { complain_io(e) }
+    if y is .Err(e) { complain_io(e) }
+    match move x {
+        .Ok(p) => match move y {
+            .Ok(q) => .Some((move p, move q)),
+            .Err(_) => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Compares the two operands. A file and a directory mean the file of that name inside it.
+priv fn diff_operands(o: Options, mut out: Out) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    let .Some(pair) = find_pair(o.files[0], o.files[1], o.new_file, o.new_file) else { return TROUBLE }
+    let (a, b) = move pair
+    if a.missing && b.missing {
+        complain_io(std.sys.io_of(std.os.ENOENT, a.path.to_str_lossy()))
+        complain_io(std.sys.io_of(std.os.ENOENT, b.path.to_str_lossy()))
+        return TROUBLE
+    }
+    if (a.is_dir() || a.missing) && (b.is_dir() || b.missing) && (a.is_dir() || b.is_dir()) { return diff_dirs(o, a, b, mut out)? }
+    if a.is_dir() && !b.missing { a = find_side(a.path.join(b.path.file_name() ?? []), o.new_file)? }
+    if b.is_dir() && !a.missing { b = find_side(b.path.join(a.path.file_name() ?? []), o.new_file)? }
+    diff_files(o, a, b, false, mut out)?
+}
+
+priv fn run(words: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { Misuse, std.sys.IoError }
+{
+    let o = parse_options(words)?
+    if o.help {
+        std.sys.Stdio.write_out(USAGE)?
+        return SAME
+    }
+    if o.version {
+        std.sys.Stdio.write_out("$VERSION\n")?
+        return SAME
+    }
+    if o.files.len() < 2 {
+        let last = if words.len() == 0 { "bdiff" } else { shown(words[words.len() - 1]) }
+        fail Misuse { message: "missing operand after '$last'" }
+    }
+    if o.files.len() > 2 { fail Misuse { message: "extra operand '${o.files[2].to_str_lossy()}'" } }
+    let color = match o.color {
+        .Always => true,
+        .Never => false,
+        .Auto => std.sys.Stdio.is_tty(1) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb",
+    }
+    let out = Out.new(color)
+    let status = diff_operands(o, mut out) catch {
+        e => {
+            out.flush()?
+            fail e
+        },
+    }
+    out.flush()?
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let words = std.os.args_bytes()
+        try { run(words)? } catch {
+            Misuse { message, hint } => {
+                complain(message)
+                if hint { complain("Try 'bdiff --help' for more information.") }
+                TROUBLE
+            },
+            // The reader went away, as `bdiff a b | head` does. There is nobody left to tell.
+            std.sys.IoError { kind, .. } if kind is .BrokenPipe => TROUBLE,
+            std.sys.IoError { kind, path } => {
+                complain("$path: ${kind.message()}")
+                TROUBLE
+            },
+        }
+    }
+}

@@ -1,0 +1,211 @@
+namespace bdiff
+
+pub const VERSION: str = "bdiff 0.1.0"
+
+priv const USAGE: str = """
+    Usage: bdiff [OPTION]... FILES
+    Compare FILES line by line. FILES are two files, two directories, or one of each.
+    Use '-' for standard input.
+
+      -u, -U NUM, --unified[=NUM]   unified format with NUM (default 3) lines of context
+          --normal                  normal format (the default)
+      -q, --brief                   report only when files differ
+      -s, --report-identical-files  report when two files are the same
+          --label LABEL             use LABEL instead of file name and timestamp
+                                      (can be repeated)
+          --color[=WHEN]            color the output; WHEN is always, never or auto
+
+      -r, --recursive               compare subdirectories too
+      -N, --new-file                treat absent files as empty
+      -a, --text                    treat all files as text
+
+      -d, --minimal                 find the smallest set of changes, however long it takes
+          --patience                match lines that occur once in each file first
+          --histogram               match runs around the rarest lines first
+          --diff-algorithm=NAME     myers (default), minimal, patience or histogram
+          --horizon-lines=NUM       let changes slide over NUM lines of the common start and end
+
+          --help                    show this help
+      -v, --version                 show the version
+
+    Exit status is 0 if the files are the same, 1 if they differ and 2 on trouble.
+    """
+
+@derive(Copy, Eq, Show)
+pub enum Format { Normal, Unified }
+
+@derive(Copy, Eq, Show)
+pub enum Color { Never, Auto, Always }
+
+pub struct Options {
+    pub format: Format = .Normal
+    pub context: u64 = 3
+    pub horizon: u64 = 0
+    pub method: Method = .Myers
+    pub brief: bool = false
+    pub report_same: bool = false
+    pub recursive: bool = false
+    pub new_file: bool = false
+    pub text: bool = false
+    pub color: Color = .Never
+    pub labels: Vec<std.bytes.Bytes> = []
+    pub files: Vec<std.path.OsPath> = []
+    /// The options as typed, each after a space, for the `diff -r a/x b/x` line above each file.
+    pub switches: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub help: bool = false
+    pub version: bool = false
+}
+
+/// Why the command line makes no sense.
+pub struct Misuse {
+    pub message: str
+    /// Whether to point at `--help`.
+    pub hint: bool = true
+}
+
+priv fn shown(word: [u8]) -> str { std.text.from_utf8_lossy(word) }
+
+priv fn lines_arg(word: [u8], what: str) -> u64 fails { Misuse } {
+    let at: u64 = 0
+    let n = std.bytes.parse_u64(word, 10, mut at) catch { _ => fail Misuse { message: "invalid $what '${shown(word)}'" } }
+    if at != word.len { fail Misuse { message: "invalid $what '${shown(word)}'" } }
+    n
+}
+
+priv fn method_arg(word: [u8]) -> Method fails { Misuse } {
+    if word.eq("myers") || word.eq("default") { return .Myers }
+    if word.eq("minimal") { return .Minimal }
+    if word.eq("patience") { return .Patience }
+    if word.eq("histogram") { return .Histogram }
+    fail Misuse { message: "invalid algorithm '${shown(word)}'" }
+}
+
+priv fn color_arg(word: [u8]) -> Color fails { Misuse } {
+    if word.eq("always") { return .Always }
+    if word.eq("auto") { return .Auto }
+    if word.eq("never") { return .Never }
+    fail Misuse { message: "invalid color '${shown(word)}'" }
+}
+
+/// Long options, whether each takes a value (`Some(true)` when it must), and none that GNU diff
+/// spells differently.
+priv const LONG: [(str, Option<bool>); 20] = [
+    ("unified", .Some(false)), ("normal", .None), ("brief", .None), ("report-identical-files", .None),
+    ("label", .Some(true)), ("color", .Some(false)), ("recursive", .None), ("new-file", .None),
+    ("text", .None), ("minimal", .None), ("patience", .None), ("histogram", .None),
+    ("diff-algorithm", .Some(true)), ("horizon-lines", .Some(true)), ("speed-large-files", .None),
+    ("help", .None), ("version", .None), ("no-color", .None), ("no-dereference", .None), ("context", .Some(false)),
+]
+
+priv fn set_long(mut o: Options, name: str, value: Option<[u8]>) fails { Misuse } {
+    match name {
+        "unified" => {
+            o.format = .Unified
+            if value is .Some(v) { o.context = lines_arg(v, "context length")? }
+        },
+        "normal" => o.format = .Normal,
+        "brief" => o.brief = true,
+        "report-identical-files" => o.report_same = true,
+        "label" => {
+            if value is .Some(v) { o.labels.push(std.bytes.Bytes.from_vec(v.to_vec())) }
+            if o.labels.len() > 2 { fail Misuse { message: "too many file label options", hint: false } }
+        },
+        "color" => o.color = if value is .Some(v) { color_arg(v)? } else { .Auto },
+        "no-color" => o.color = .Never,
+        "recursive" => o.recursive = true,
+        "new-file" => o.new_file = true,
+        "text" => o.text = true,
+        "minimal" => o.method = .Minimal,
+        "patience" => o.method = .Patience,
+        "histogram" => o.method = .Histogram,
+        "diff-algorithm" => if value is .Some(v) { o.method = method_arg(v)? },
+        "horizon-lines" => if value is .Some(v) { o.horizon = lines_arg(v, "horizon length")? },
+        // The default search is already the fast one.
+        "speed-large-files" => {},
+        "help" => o.help = true,
+        "version" => o.version = true,
+        _ => fail Misuse { message: "option '--$name' is not supported" },
+    }
+}
+
+/// Finds the one long option `name` is short for.
+priv fn long_option(name: [u8]) -> (str, Option<bool>) fails { Misuse } {
+    let found: Option<u64> = .None
+    for i in 0..LONG.len() {
+        if name.eq(LONG[i].0) { return LONG[i] }
+        if std.bytes.starts_with(LONG[i].0, name) {
+            if found is .Some(_) { fail Misuse { message: "option '--${shown(name)}' is ambiguous" } }
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else { fail Misuse { message: "unrecognized option '--${shown(name)}'" } }
+    LONG[i]
+}
+
+/// Reads the words after the program's name.
+pub fn parse_options(words: Vec<std.bytes.Bytes>) -> Options fails { Misuse } {
+    let o = Options {}
+    let i: u64 = 0
+    let only_files = false
+    while i < words.len() {
+        let word = words[i].view_of()
+        i += 1
+        if only_files || word.len < 2 || word[0] != '-' {
+            o.files.push(std.path.OsPath.from_bytes(word))
+            continue
+        }
+        if word.eq("--") {
+            only_files = true
+            continue
+        }
+        o.switches.push_byte(' ')
+        push_shell_word(mut o.switches, word)
+        if word[1] == '-' {
+            let equals = word.find_byte(2, word.len, '=')
+            let (name, takes) = long_option(word[2..equals])?
+            let value: Option<[u8]> = if equals < word.len { .Some(word[equals + 1..]) } else { .None }
+            if value is .Some(_) && takes is .None { fail Misuse { message: "option '--$name' doesn't allow an argument" } }
+            if value is .None && takes is .Some(true) {
+                if i == words.len() { fail Misuse { message: "option '--$name' requires an argument" } }
+                value = .Some(words[i].view_of())
+                o.switches.push_byte(' ')
+                push_shell_word(mut o.switches, words[i])
+                i += 1
+            }
+            set_long(mut o, name, value)?
+            continue
+        }
+        let at: u64 = 1
+        while at < word.len {
+            let c = word[at]
+            at += 1
+            match c {
+                'u' => o.format = .Unified,
+                'q' => o.brief = true,
+                's' => o.report_same = true,
+                'r' => o.recursive = true,
+                'N' => o.new_file = true,
+                'a' => o.text = true,
+                'd' => o.method = .Minimal,
+                'H' => {},
+                'v' => o.version = true,
+                'U' | 'L' => {
+                    let value = word[at..]
+                    if at == word.len {
+                        if i == words.len() { fail Misuse { message: "option requires an argument -- '${shown([c])}'" } }
+                        value = words[i].view_of()
+                        o.switches.push_byte(' ')
+                        push_shell_word(mut o.switches, words[i])
+                        i += 1
+                    }
+                    at = word.len
+                    set_long(mut o, if c == 'U' { "unified" } else { "label" }, .Some(value))?
+                },
+                'b' | 'B' | 'c' | 'C' | 'D' | 'e' | 'E' | 'F' | 'i' | 'I' | 'l' | 'n' | 'p' | 'S' | 't' | 'T' | 'w' | 'W' | 'x' | 'X' | 'y' | 'Z' =>
+                    fail Misuse { message: "option '-${shown([c])}' is not supported" },
+                _ => fail Misuse { message: "invalid option -- '${shown([c])}'" },
+            }
+        }
+    }
+    o
+}

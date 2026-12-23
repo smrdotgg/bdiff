@@ -1,0 +1,446 @@
+namespace bdiff
+
+/// How to pick matching lines when more than one choice is possible.
+@derive(Copy, Eq, Show)
+pub enum Method {
+    /// The shortest script, or close to it where finding the shortest would take too long.
+    Myers
+    /// The shortest script, however long it takes.
+    Minimal
+    /// Lines that occur once in each file first.
+    Patience
+    /// Runs around the rarest lines first.
+    Histogram
+}
+
+/// `len` equal lines from `x` in the old ids and `y` in the new.
+@derive(Copy, Eq, Show)
+pub struct Match { pub x: u64, pub y: u64, pub len: u64 }
+
+/// A rectangle of the edit graph, or a match waiting for its turn when `matched` is set.
+@derive(Copy)
+priv struct Task { x0: u64, x1: u64, y0: u64, y1: u64, matched: bool }
+
+/// Where to split a rectangle. `exact` says a shortest path runs through it.
+@derive(Copy)
+priv struct Cut { x: u64, y: u64, exact: bool }
+
+/// Longest side the one-word bit table solves.
+priv const WORD: u64 = 64
+/// Largest bit table, in words, that replaces a long Myers search (8 MiB).
+priv const TABLE_WORDS: u64 = 1_048_576
+/// Search depth at which Myers stops looking for a shortest path in a larger rectangle.
+priv const DEPTH_LIMIT: u64 = 256
+/// Lines more frequent than this never start a histogram split.
+priv const COMMON_LINE: u32 = 64
+
+/// Finds common subsequences of two id lists. Holds only scratch space, so reuse it.
+pub struct Graph {
+    pub matches: Vec<Match>
+    priv tasks: Vec<Task>
+    /// Furthest old index on each diagonal, from the start and from the end.
+    priv ahead: Vec<i32>
+    priv behind: Vec<i32>
+    /// One entry per id, zero between uses.
+    priv in_old: Vec<u32>
+    priv in_new: Vec<u32>
+    /// Bit table rows, and the next old index with the same id.
+    priv bits: Vec<u64>
+    priv next_old: Vec<u32>
+    priv pairs: Vec<Match>
+    priv piles: Vec<u32>
+    priv links: Vec<u32>
+}
+
+pub fn Graph.new() -> Graph {
+    Graph {
+        matches: [], tasks: [], ahead: [], behind: [], in_old: [], in_new: [],
+        bits: [], next_old: [], pairs: [], piles: [], links: [],
+    }
+}
+
+/// Makes `v` at least `n` long without clearing what it holds.
+priv fn widen<T: std.Copy>(mut v: Vec<T>, n: u64, move x: T) {
+    if v.len() < n { v = Vec.filled(n + n / 2, move x) }
+}
+
+/// Fills `matches` with a common subsequence of `xs` and `ys`, whose ids are below `ids`.
+pub fn Graph.solve(mut g: Graph, xs: [u32], ys: [u32], ids: u64, method: Method) {
+    g.matches.clear()
+    g.tasks.clear()
+    widen(mut g.in_old, ids, 0)
+    widen(mut g.in_new, ids, 0)
+    widen(mut g.next_old, xs.len, 0)
+    g.tasks.push(Task { x0: 0, x1: xs.len, y0: 0, y1: ys.len, matched: false })
+    while (try g.tasks.pop()).ok() is .Some(t) {
+        if t.matched {
+            add_match(mut g, t.x0, t.y0, t.x1 - t.x0)
+        } else {
+            g.step(xs, ys, t, method)
+        }
+    }
+}
+
+/// Records a match, joining it to the one it continues.
+priv fn add_match(mut g: Graph, x: u64, y: u64, len: u64) {
+    if len == 0 { return }
+    let n = g.matches.len()
+    if n > 0 {
+        let m = g.matches[n - 1]
+        if m.x + m.len == x && m.y + m.len == y {
+            g.matches[n - 1].len += len
+            return
+        }
+    }
+    g.matches.push(Match { x, y, len })
+}
+
+priv fn Graph.later(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64) {
+    if x0 < x1 && y0 < y1 { g.tasks.push(Task { x0, x1, y0, y1, matched: false }) }
+}
+
+priv fn Graph.later_match(mut g: Graph, x: u64, y: u64, len: u64) {
+    if len > 0 { g.tasks.push(Task { x0: x, x1: x + len, y0: y, y1: y + len, matched: true }) }
+}
+
+/// Settles one rectangle or splits it. Tasks are popped last first, so push them right to left.
+priv fn Graph.step(mut g: Graph, xs: [u32], ys: [u32], t: Task, method: Method) {
+    let (x0, x1, y0, y1) = (t.x0, t.x1, t.y0, t.y1)
+    let head: u64 = 0
+    while x0 + head < x1 && y0 + head < y1 && xs[x0 + head] == ys[y0 + head] { head += 1 }
+    add_match(mut g, x0, y0, head)
+    x0 += head
+    y0 += head
+    let tail: u64 = 0
+    while x0 + tail < x1 && y0 + tail < y1 && xs[x1 - tail - 1] == ys[y1 - tail - 1] { tail += 1 }
+    x1 -= tail
+    y1 -= tail
+    g.later_match(x1, y1, tail)
+    let n = x1 - x0
+    let m = y1 - y0
+    if n == 0 || m == 0 { return }
+    if method is .Patience && g.split_at_unique(xs, ys, x0, x1, y0, y1) { return }
+    if method is .Histogram && g.split_at_rare(xs, ys, x0, x1, y0, y1) { return }
+    if n <= WORD {
+        g.solve_word(xs, ys, x0, x1, y0, y1)
+        return
+    }
+    let words = (n + WORD - 1) / WORD * m
+    let small = words <= TABLE_WORDS
+    let limit = if small { 16 + words.isqrt() } else if method is .Minimal { std.u64.MAX } else { DEPTH_LIMIT }
+    let cut = g.find_cut(xs, ys, x0, x1, y0, y1, limit)
+    if !cut.exact {
+        if small {
+            solve_bits(mut g, xs, ys, x0, x1, y0, y1)
+            return
+        }
+        if g.split_at_unique(xs, ys, x0, x1, y0, y1) { return }
+    }
+    g.later(cut.x, x1, cut.y, y1)
+    g.later(x0, cut.x, y0, cut.y)
+}
+
+/// Myers' search from both ends at once. Where the two meet lies on a shortest path. After
+/// `limit` rounds it settles for the furthest point either side reached.
+priv fn Graph.find_cut(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64, limit: u64) -> Cut {
+    let old = xs[x0..x1]
+    let new = ys[y0..y1]
+    let n = old.len.to_i64()
+    let m = new.len.to_i64()
+    let size = old.len + new.len + 3
+    widen(mut g.ahead, size, 0)
+    widen(mut g.behind, size, 0)
+    let ahead = g.ahead.view_of_mut()
+    let behind = g.behind.view_of_mut()
+    // Diagonal `x - y` sits at `x - y + zero`, leaving a free cell at each end.
+    let zero = m + 1
+    let top = n + m + 1
+    let odd = (n - m) % 2 != 0
+    let (f_lo, f_hi) = (zero, zero)
+    let (b_lo, b_hi) = (n + 1, n + 1)
+    ahead[zero.to_u64()] = 0
+    behind[(n + 1).to_u64()] = n.to_i32()
+    let round: u64 = 0
+    loop {
+        round += 1
+        if f_lo > 1 {
+            f_lo -= 1
+            ahead[(f_lo - 1).to_u64()] = -1
+        } else { f_lo += 1 }
+        if f_hi < top {
+            f_hi += 1
+            ahead[(f_hi + 1).to_u64()] = -1
+        } else { f_hi -= 1 }
+        let k = f_hi
+        while k >= f_lo {
+            let left = ahead[(k - 1).to_u64()].to_i64()
+            let right = ahead[(k + 1).to_u64()].to_i64()
+            let x = if left >= right { left + 1 } else { right }
+            let y = x - (k - zero)
+            while x < n && y < m && old[x.to_u64()] == new[y.to_u64()] {
+                x += 1
+                y += 1
+            }
+            ahead[k.to_u64()] = x.to_i32()
+            if odd && k >= b_lo && k <= b_hi && behind[k.to_u64()].to_i64() <= x && x <= n && y <= m {
+                return Cut { x: x0 + x.to_u64(), y: y0 + y.to_u64(), exact: true }
+            }
+            k -= 2
+        }
+        if b_lo > 1 {
+            b_lo -= 1
+            behind[(b_lo - 1).to_u64()] = std.i32.MAX
+        } else { b_lo += 1 }
+        if b_hi < top {
+            b_hi += 1
+            behind[(b_hi + 1).to_u64()] = std.i32.MAX
+        } else { b_hi -= 1 }
+        k = b_hi
+        while k >= b_lo {
+            let left = behind[(k - 1).to_u64()].to_i64()
+            let right = behind[(k + 1).to_u64()].to_i64()
+            let x = if left < right { left } else { right - 1 }
+            let y = x - (k - zero)
+            while x > 0 && y > 0 && old[(x - 1).to_u64()] == new[(y - 1).to_u64()] {
+                x -= 1
+                y -= 1
+            }
+            behind[k.to_u64()] = x.to_i32()
+            if !odd && k >= f_lo && k <= f_hi && x <= ahead[k.to_u64()].to_i64() && x >= 0 && y >= 0 {
+                return Cut { x: x0 + x.to_u64(), y: y0 + y.to_u64(), exact: true }
+            }
+            k -= 2
+        }
+        if round >= limit { break }
+    }
+    // Nothing met in time: keep the side that got further.
+    let best: i64 = -1
+    let (cut_x, cut_y): (i64, i64) = (0, 0)
+    let k = f_hi
+    while k >= f_lo {
+        let x = std.num.min(ahead[k.to_u64()].to_i64(), n)
+        let y = x - (k - zero)
+        if y > m {
+            x -= y - m
+            y = m
+        }
+        if x >= 0 && y >= 0 && x + y > best {
+            best = x + y
+            cut_x = x
+            cut_y = y
+        }
+        k -= 2
+    }
+    k = b_hi
+    while k >= b_lo {
+        let x = std.num.max(behind[k.to_u64()].to_i64(), 0)
+        let y = x - (k - zero)
+        if y < 0 {
+            x -= y
+            y = 0
+        }
+        if x <= n && y <= m && (n - x) + (m - y) > best {
+            best = (n - x) + (m - y)
+            cut_x = x
+            cut_y = y
+        }
+        k -= 2
+    }
+    Cut { x: x0 + cut_x.to_u64(), y: y0 + cut_y.to_u64(), exact: false }
+}
+
+/// Exact answer for at most 64 old lines: one word per new line. A zero at bit `i` of a row says
+/// the common subsequence grows when old line `i` joins (Hyyro, 2004).
+priv fn Graph.solve_word(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64) {
+    // `in_old` holds the last index of each id plus one, and `next_old` the one before it.
+    g.index_old(xs, x0, x1)
+    g.bits.clear()
+    g.bits.reserve(y1 - y0)
+    let v: u64 = std.u64.MAX
+    for y in y0..y1 {
+        let hits: u64 = 0
+        let p = g.in_old[ys[y].to_u64()]
+        while p != 0 {
+            hits |= 1u64 << (p.to_u64() - 1)
+            p = g.next_old[p.to_u64() - 1]
+        }
+        let u = v & hits
+        v = v.wrapping_add(u) | (v - u)
+        g.bits.push(v)
+    }
+    g.forget_old(xs, x0, x1)
+    g.walk_bits(x0, x1, y0, y1, 1)
+}
+
+/// `solve_word` for more old lines, with the carry running through several words per row.
+priv fn solve_bits(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64) {
+    let width = (x1 - x0 + WORD - 1) / WORD
+    let rows = y1 - y0
+    g.index_old(xs, x0, x1)
+    widen(mut g.bits, width * rows, 0)
+    let hits: Vec<u64> = Vec.filled(width, 0)
+    let v: Vec<u64> = Vec.filled(width, std.u64.MAX)
+    for y in 0..rows {
+        let first = g.in_old[ys[y0 + y].to_u64()]
+        if first != 0 {
+            let p = first
+            let low = width
+            while p != 0 {
+                let i = p.to_u64() - 1
+                hits[i / WORD] |= 1u64 << (i % WORD)
+                low = i / WORD
+                p = g.next_old[i]
+            }
+            let high = (first.to_u64() - 1) / WORD
+            let carry: u64 = 0
+            let w = low
+            while w < width && (w <= high || carry != 0) {
+                let old = v[w]
+                let u = old & hits[w]
+                hits[w] = 0
+                let sum = old.wrapping_add(u)
+                let total = sum.wrapping_add(carry)
+                carry = if sum < old || total < sum { 1 } else { 0 }
+                v[w] = total | (old - u)
+                w += 1
+            }
+        }
+        let row = g.bits.slice_mut(y * width, (y + 1) * width)
+        let _ = row.copy_from(v)
+    }
+    g.forget_old(xs, x0, x1)
+    g.walk_bits(x0, x1, y0, y1, width)
+}
+
+/// Points `in_old` at the last place of each id in `xs[x0..x1]` and links each place to the one
+/// before it, counting from one so that zero means none.
+priv fn Graph.index_old(mut g: Graph, xs: [u32], x0: u64, x1: u64) {
+    for x in x0..x1 {
+        let id = xs[x].to_u64()
+        g.next_old[x - x0] = g.in_old[id]
+        g.in_old[id] = (x - x0 + 1).to_u32()
+    }
+}
+
+priv fn Graph.forget_old(mut g: Graph, xs: [u32], x0: u64, x1: u64) {
+    for x in x0..x1 { g.in_old[xs[x].to_u64()] = 0 }
+}
+
+/// Reads the matches off a finished bit table from the last corner, and queues them so the first
+/// is popped first.
+priv fn Graph.walk_bits(mut g: Graph, x0: u64, x1: u64, y0: u64, y1: u64, width: u64) {
+    let x = x1 - x0
+    let y = y1 - y0
+    let run: u64 = 0
+    while x > 0 && y > 0 {
+        let word = (x - 1) / WORD
+        let bit = 1u64 << ((x - 1) % WORD)
+        if g.bits[(y - 1) * width + word] & bit != 0 {
+            g.later_match(x0 + x, y0 + y, run)
+            run = 0
+            x -= 1
+        } else if y > 1 && g.bits[(y - 2) * width + word] & bit == 0 {
+            g.later_match(x0 + x, y0 + y, run)
+            run = 0
+            y -= 1
+        } else {
+            x -= 1
+            y -= 1
+            run += 1
+        }
+    }
+    g.later_match(x0 + x, y0 + y, run)
+}
+
+/// Notes in `seen` where each id of `ids[from..to]` occurs: its index plus one, or `NO_ID` when
+/// there are several.
+priv fn note_places(mut seen: Vec<u32>, ids: [u32], from: u64, to: u64) {
+    for i in from..to {
+        let id = ids[i].to_u64()
+        seen[id] = if seen[id] == 0 { (i + 1).to_u32() } else { NO_ID }
+    }
+}
+
+/// Splits at the lines found once on each side, keeping the longest list of them that is in order
+/// on both. Reports whether there were any.
+priv fn Graph.split_at_unique(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64) -> bool {
+    note_places(mut g.in_old, xs, x0, x1)
+    note_places(mut g.in_new, ys, y0, y1)
+    g.pairs.clear()
+    for x in x0..x1 {
+        let id = xs[x].to_u64()
+        let y = g.in_new[id]
+        if g.in_old[id] != NO_ID && y != 0 && y != NO_ID { g.pairs.push(Match { x, y: y.to_u64() - 1, len: 1 }) }
+    }
+    for x in x0..x1 { g.in_old[xs[x].to_u64()] = 0 }
+    for y in y0..y1 { g.in_new[ys[y].to_u64()] = 0 }
+    if g.pairs.len() == 0 { return false }
+    // Patience sorting: pile `i` ends with the pair that closes the best list of length `i + 1`.
+    g.piles.clear()
+    g.links.clear()
+    for i in 0..g.pairs.len() {
+        let y = g.pairs[i].y
+        let lo: u64 = 0
+        let hi = g.piles.len()
+        if hi > 0 && g.pairs[g.piles[hi - 1].to_u64()].y < y { lo = hi }
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if g.pairs[g.piles[mid].to_u64()].y < y { lo = mid + 1 } else { hi = mid }
+        }
+        g.links.push(if lo > 0 { g.piles[lo - 1] } else { NO_ID })
+        if lo == g.piles.len() { g.piles.push(i.to_u32()) } else { g.piles[lo] = i.to_u32() }
+    }
+    let at = g.piles[g.piles.len() - 1]
+    let (right_x, right_y) = (x1, y1)
+    while at != NO_ID {
+        let p = g.pairs[at.to_u64()]
+        g.later(p.x + 1, right_x, p.y + 1, right_y)
+        g.later_match(p.x, p.y, 1)
+        right_x = p.x
+        right_y = p.y
+        at = g.links[at.to_u64()]
+    }
+    g.later(x0, right_x, y0, right_y)
+    true
+}
+
+/// Splits around the best run of equal lines: the one with the rarest line, then the longest.
+/// Reports whether there was one.
+priv fn Graph.split_at_rare(mut g: Graph, xs: [u32], ys: [u32], x0: u64, x1: u64, y0: u64, y1: u64) -> bool {
+    g.index_old(xs, x0, x1)
+    for x in x0..x1 { g.in_new[xs[x].to_u64()] += 1 }
+    let best = Match { x: 0, y: 0, len: 0 }
+    let best_count = COMMON_LINE + 1
+    let y = y0
+    while y < y1 {
+        let id = ys[y].to_u64()
+        let next_y = y + 1
+        if g.in_new[id] != 0 && g.in_new[id] <= best_count {
+            let p = g.in_old[id]
+            while p != 0 {
+                let x = x0 + p.to_u64() - 1
+                let from: u64 = 0
+                while x - from > x0 && y - from > y0 && xs[x - from - 1] == ys[y - from - 1] { from += 1 }
+                let to: u64 = 1
+                while x + to < x1 && y + to < y1 && xs[x + to] == ys[y + to] { to += 1 }
+                let count = g.in_new[id]
+                for i in x - from..x + to { count = std.num.min(count, g.in_new[xs[i].to_u64()]) }
+                let len = from + to
+                if count < best_count || (count == best_count && len > best.len) {
+                    best = Match { x: x - from, y: y - from, len }
+                    best_count = count
+                }
+                if y + to > next_y { next_y = y + to }
+                p = g.next_old[p.to_u64() - 1]
+            }
+        }
+        y = next_y
+    }
+    for x in x0..x1 { g.in_new[xs[x].to_u64()] = 0 }
+    g.forget_old(xs, x0, x1)
+    if best.len == 0 { return false }
+    g.later(best.x + best.len, x1, best.y + best.len, y1)
+    g.later_match(best.x, best.y, best.len)
+    g.later(x0, best.x, y0, best.y)
+    true
+}

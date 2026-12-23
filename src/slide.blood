@@ -1,0 +1,85 @@
+namespace bdiff
+
+/// Moves each changed run as far down as equal lines allow, joining runs that meet. A run that can
+/// sit next to a change in the other file stays there. The script keeps its length and reads the
+/// way people expect: an added function shows its own closing brace, not the one above it.
+/// `lo` and `hi` bound the bytes of `d` a run may move over.
+pub fn slide(d: [u8], mut runs: Vec<Run>, other: Vec<Run>, lo: u64, hi: u64) {
+    let done: u64 = 0
+    let next: u64 = 0
+    let near: u64 = 0
+    while next < runs.len() {
+        let r = runs[next]
+        next += 1
+        let beside: Option<u64> = .None
+        loop {
+            let count = r.count
+            loop {
+                if done > 0 && runs[done - 1].unchanged == r.unchanged {
+                    done -= 1
+                    r = Run { count: runs[done].count + r.count, bytes: runs[done].bytes + r.bytes, ..runs[done] }
+                    continue
+                }
+                if r.at <= lo || !step_up(d, mut r, lo) { break }
+            }
+            beside = if has_run(other, r.unchanged, mut near) { .Some(r.unchanged) } else { .None }
+            loop {
+                if next < runs.len() && runs[next].unchanged == r.unchanged {
+                    r.count += runs[next].count
+                    r.bytes += runs[next].bytes
+                    next += 1
+                    continue
+                }
+                if r.at + r.bytes >= hi || !step_down(d, mut r, hi) { break }
+                if has_run(other, r.unchanged, mut near) { beside = .Some(r.unchanged) }
+            }
+            if r.count == count { break }
+        }
+        if beside is .Some(unchanged) {
+            while r.unchanged > unchanged { let _ = step_up(d, mut r, lo) }
+        }
+        runs[done] = r
+        done += 1
+    }
+    runs.truncate(done)
+}
+
+/// Whether `runs` has one at `unchanged`. `near` remembers the last place looked.
+@inline
+priv fn has_run(runs: [Run], unchanged: u64, mut near: u64) -> bool {
+    while near < runs.len && runs[near].unchanged < unchanged { near += 1 }
+    while near > 0 && (near == runs.len || runs[near].unchanged > unchanged) { near -= 1 }
+    while near < runs.len && runs[near].unchanged < unchanged { near += 1 }
+    near < runs.len && runs[near].unchanged == unchanged
+}
+
+/// Moves `r` up a line if the line above it equals its last line.
+@inline
+priv fn step_up(d: [u8], mut r: Run, lo: u64) -> bool {
+    let end = r.at + r.bytes
+    // Most lines differ just before their newline, so look there first.
+    if d[end - 1] != '\n' || (r.at >= 2 && d[r.at - 2] != d[end - 2]) { return false }
+    let above = prev_line(d, r.at, lo)
+    let last = prev_line(d, end, lo)
+    if !std.bytes.eq(d[above..r.at], d[last..end]) { return false }
+    r.at = above
+    r.bytes = last - above
+    r.line -= 1
+    r.unchanged -= 1
+    true
+}
+
+/// Moves `r` down a line if the line below it equals its first line.
+@inline
+priv fn step_down(d: [u8], mut r: Run, hi: u64) -> bool {
+    let end = r.at + r.bytes
+    if d[r.at] != d[end] { return false }
+    let first = next_line(d, r.at, end)
+    let below = next_line(d, end, hi)
+    if !std.bytes.eq(d[r.at..first], d[end..below]) { return false }
+    r.at = first
+    r.bytes = below - first
+    r.line += 1
+    r.unchanged += 1
+    true
+}

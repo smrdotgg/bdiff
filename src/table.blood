@@ -1,0 +1,202 @@
+// Kernel: line_hash folds 16 bytes per multiply; scan_lines finds newlines 64 bytes at a time.
+// Reference: src/table_tests.blood#slow_ids
+// Test: src/table_tests.blood#lines get equal ids exactly when their bytes are equal
+namespace bdiff
+
+/// The id of a line the other file does not have.
+pub const NO_ID: u32 = 0xffff_ffff
+
+priv const K0: u64 = 0xa076_1d64_78bd_642f
+priv const K1: u64 = 0xe703_7ed1_a0b4_28db
+priv const K2: u64 = 0x8ebc_6af0_9c88_c6e3
+
+@inline(always)
+priv fn fold(x: u64, y: u64) -> u64 { x.wrapping_mul(y) ^ x.mul_hi(y) }
+
+/// A 64-bit hash of `d[at..at + n]`.
+@inline(always)
+@overflow(wrap)
+priv fn line_hash(d: [u8], at: u64, n: u64) -> u64 {
+    let x: u64 = 0
+    let y: u64 = 0
+    let h = K0 ^ n
+    if n > 16 {
+        let i = at
+        let last = at + n - 16
+        while i < last {
+            h = fold(std.bytes.load_u64_le(d, i) ^ K1, std.bytes.load_u64_le(d, i + 8) ^ h)
+            i += 16
+        }
+        x = std.bytes.load_u64_le(d, last)
+        y = std.bytes.load_u64_le(d, last + 8)
+    } else if n >= 8 {
+        x = std.bytes.load_u64_le(d, at)
+        y = std.bytes.load_u64_le(d, at + n - 8)
+    } else if n >= 4 {
+        x = std.bytes.load_u32_le(d, at).to_u64()
+        y = std.bytes.load_u32_le(d, at + n - 4).to_u64()
+    } else if n > 0 {
+        x = d[at].to_u64() | (d[at + n / 2].to_u64() << 8) | (d[at + n - 1].to_u64() << 16)
+    }
+    fold(K2 ^ n, fold(x ^ K1, y ^ h))
+}
+
+/// One window of one file. `starts[i]` is where line `i` begins, counted from the window's first
+/// byte, with one more entry for the end. `ids` names each line, and `kept` lists the lines whose
+/// text the other window also has.
+pub struct Lines {
+    pub starts: Vec<u32>
+    pub ids: Vec<u32>
+    pub kept: Vec<u32>
+}
+
+/// Gives equal lines equal ids. A slot holds the top bits of a line's hash and its id plus one,
+/// so most lookups touch one cache line and never the text. Two different lines could share a
+/// hash, so callers compare the bytes before they trust a match.
+pub struct Table {
+    priv slots: Vec<u64>
+    priv id_bits: u64
+    pub old: Lines
+    pub new: Lines
+    /// How often each id occurs in the old and new window.
+    pub old_count: Vec<u32>
+    pub new_count: Vec<u32>
+}
+
+pub fn Table.new() -> Table {
+    Table {
+        slots: [], id_bits: 0,
+        old: Lines { starts: [], ids: [], kept: [] },
+        new: Lines { starts: [], ids: [], kept: [] },
+        old_count: [], new_count: [],
+    }
+}
+
+/// Makes `v` hold `n` copies of `x`, keeping its storage when that is large enough.
+priv fn refill<T: std.Copy>(mut v: Vec<T>, n: u64, move x: T) {
+    if v.len() < n {
+        v = Vec.filled(n, move x)
+        return
+    }
+    v.truncate(n)
+    let all = v.view_of_mut()
+    all.fill(x)
+}
+
+/// Fills `starts` with every line start in `d[from..to]`, then the end.
+priv fn scan_lines(d: [u8], from: u64, to: u64, mut starts: Vec<u32>) {
+    starts.clear()
+    starts.push(0)
+    let i = from
+    while i + 64 <= to {
+        let lo = (std.simd.u8x32.load(d, i) == '\n').bitmask().to_u64()
+        let hi = (std.simd.u8x32.load(d, i + 32) == '\n').bitmask().to_u64()
+        let newline = lo | (hi << 32)
+        while newline != 0 {
+            starts.push((i - from + newline.trailing_zeros() + 1).to_u32())
+            newline &= newline - 1
+        }
+        i += 64
+    }
+    while i < to {
+        if d[i] == '\n' { starts.push((i - from + 1).to_u32()) }
+        i += 1
+    }
+    let size = (to - from).to_u32()
+    if starts[starts.len() - 1] != size { starts.push(size) }
+}
+
+/// Splits both windows into lines and names them. Fewer than 4 GiB may be loaded at once.
+pub fn Table.load(mut t: Table, a: [u8], a_from: u64, a_to: u64, b: [u8], b_from: u64, b_to: u64)
+    requires a_to - a_from < 0xffff_ffff && b_to - b_from < 0xffff_ffff
+{
+    scan_lines(a, a_from, a_to, mut t.old.starts)
+    scan_lines(b, b_from, b_to, mut t.new.starts)
+    let lines = t.old.starts.len() - 1
+    let bits: u64 = 10
+    while (1u64 << bits) < 2 * lines { bits += 1 }
+    t.id_bits = bits
+    refill(mut t.slots, 1u64 << bits, 0)
+    t.old_count.clear()
+    t.new_count.clear()
+    t.name_old(a, a_from)
+    t.name_new(b, b_from)
+    keep_shared(mut t.old, t.new_count)
+    keep_shared(mut t.new, t.old_count)
+}
+
+priv fn Table.name_old(mut t: Table, d: [u8], from: u64) {
+    let mask = (1u64 << t.id_bits) - 1
+    let n = t.old.starts.len() - 1
+    t.old.ids.clear()
+    t.old.ids.reserve(n)
+    let start = from
+    for i in 0..n {
+        let end = from + t.old.starts[i + 1].to_u64()
+        let h = line_hash(d, start, end - start)
+        let tag = h & ~mask
+        let slot = h & mask
+        let id: u64 = 0
+        loop {
+            let e = t.slots[slot]
+            if e == 0 {
+                id = t.old_count.len()
+                t.slots[slot] = tag | (id + 1)
+                t.old_count.push(0)
+                t.new_count.push(0)
+                break
+            }
+            if (e & ~mask) == tag {
+                id = (e & mask) - 1
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+        t.old_count[id] += 1
+        t.old.ids.push(id.to_u32())
+        start = end
+    }
+}
+
+priv fn Table.name_new(mut t: Table, d: [u8], from: u64) {
+    let mask = (1u64 << t.id_bits) - 1
+    let n = t.new.starts.len() - 1
+    t.new.ids.clear()
+    t.new.ids.reserve(n)
+    let start = from
+    for i in 0..n {
+        let end = from + t.new.starts[i + 1].to_u64()
+        let h = line_hash(d, start, end - start)
+        let tag = h & ~mask
+        let slot = h & mask
+        let id = NO_ID
+        loop {
+            let e = t.slots[slot]
+            if e == 0 { break }
+            if (e & ~mask) == tag {
+                let found = (e & mask) - 1
+                t.new_count[found] += 1
+                id = found.to_u32()
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+        t.new.ids.push(id)
+        start = end
+    }
+}
+
+/// Drops lines the other window lacks: no edit script can keep them. `ids` shrinks to match.
+priv fn keep_shared(mut s: Lines, other_count: Vec<u32>) {
+    s.kept.clear()
+    let n: u64 = 0
+    for i in 0..s.ids.len() {
+        let id = s.ids[i]
+        if id != NO_ID && other_count[id.to_u64()] > 0 {
+            s.ids[n] = id
+            n += 1
+            s.kept.push(i.to_u32())
+        }
+    }
+    s.ids.truncate(n)
+}

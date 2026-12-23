@@ -1,0 +1,46 @@
+namespace bdiff
+
+priv fn slow_lines(d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let line: Vec<u8> = []
+    for c in d {
+        line.push(c)
+        if c == '\n' { out.push(std.mem.take(mut line)) }
+    }
+    if line.len() > 0 { out.push(move line) }
+    out
+}
+
+/// The lines of `d` that `other` also has.
+priv fn slow_ids(d: Vec<Vec<u8>>, other: Vec<Vec<u8>>) -> Vec<u64> {
+    [i for i in 0..d.len() if other.contains(d[i])]
+}
+
+test "lines get equal ids exactly when their bytes are equal" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let t = Table.new()
+    for round in 0..40u64 {
+        let a = noise(mut r, 1500, round % 2 == 0)
+        let b = noise(mut r, 1500, round % 2 == 0)
+        t.load(a, 0, a.len(), b, 0, b.len())
+        let la = slow_lines(a)
+        let lb = slow_lines(b)
+        if a.len() > 0 { assert t.old.starts.len() == la.len() + 1 }
+        assert [i.to_u64() for i in t.old.kept] == slow_ids(la, lb)
+        assert [i.to_u64() for i in t.new.kept] == slow_ids(lb, la)
+        for i in 0..t.old.kept.len() {
+            for j in 0..t.new.kept.len() {
+                let same = la[t.old.kept[i].to_u64()] == lb[t.new.kept[j].to_u64()]
+                if same != (t.old.ids[i] == t.new.ids[j]) { assert false }
+            }
+        }
+    }
+}
+
+test "short lines of every length hash apart" {
+    let seen: Set<u64> = Set.new()
+    let d: Vec<u8> = Vec.new()
+    for i in 0..200u64 { d.push((i % 251).to_u8()) }
+    for n in 0..120u64 { assert seen.insert(line_hash(d, 3, n)) }
+    for at in 0..60u64 { for n in 1..20u64 { if at != 3 { assert seen.insert(line_hash(d, at, n)) } } }
+}

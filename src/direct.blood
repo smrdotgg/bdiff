@@ -1,0 +1,141 @@
+namespace bdiff
+
+/// Matching lines in a row that settle an alignment, so the search can restart after them.
+pub const ANCHOR_LINES: u64 = 64
+
+/// How one direct search ended.
+@derive(Copy, Eq, Show)
+pub enum Found { End, Anchor, TooFar }
+
+/// The furthest point `dels` deletions into one row of the search reach. `rank` is one more than
+/// the old lines passed, and zero when the row cannot get there.
+@derive(Copy)
+priv struct Reach { x: u64, y: u64, rank: u64 }
+
+/// Rows of the greedy search, reused between searches. Row `d` starts at `d * (d + 1) / 2`.
+pub struct Trail { priv rows: Vec<Reach> }
+
+pub fn Trail.new() -> Trail { Trail { rows: [] } }
+
+/// Whether the edit into `(row, i)` deletes an old line rather than inserting a new one.
+@inline(always)
+priv fn comes_from_delete(rows: [Reach], before: u64, row: u64, i: u64, a_end: u64, b_end: u64) -> bool {
+    let del = i > 0 && rows[before + i - 1].rank > 0 && rows[before + i - 1].x < a_end
+    let ins = i < row && rows[before + i].rank > 0 && rows[before + i].y < b_end
+    if del && ins { rows[before + i - 1].rank >= rows[before + i].rank } else { del }
+}
+
+/// Whether the lines before `end` repeat with a short period. Such a match says little about
+/// where the files line up again.
+priv fn repeats(d: [u8], from: u64, end: u64) -> bool {
+    let starts: [u64; 25] = [0; 25]
+    let at = end
+    for i in 0..25u64 {
+        starts[i] = at
+        if at > from { at = prev_line(d, at, from) }
+    }
+    for period in 1..=8u64 {
+        let span = starts[0] - starts[24 - period]
+        let shift = starts[0] - starts[period]
+        if span > 0 && std.bytes.eq(d[starts[0] - span..starts[0]], d[starts[0] - span - shift..starts[0] - shift]) { return true }
+    }
+    false
+}
+
+/// Greedy search straight over the bytes, one row per edit. It stores no per-line data, so files
+/// that differ in few places cost one pass. Records what it settles in `script` and moves `from`.
+/// Gives up after `budget` steps, leaving both untouched.
+pub fn search_direct(t: Texts, mut trail: Trail, mut script: Script, mut from: Place, budget: u64, anchors: bool) -> Found {
+    let a = t.a
+    let b = t.b
+    let first = match_lines(a, from.x, t.a_end, b, from.y, t.b_end)
+    from.x += first.bytes
+    from.y += first.bytes
+    from.line_x += first.lines
+    from.line_y += first.lines
+    from.unchanged += first.lines
+    if from.x == t.a_end && from.y == t.b_end { return .End }
+    trail.rows.clear()
+    trail.rows.push(Reach { x: from.x, y: from.y, rank: 1 })
+    let row: u64 = 0
+    let steps: u64 = 0
+    let compared: u64 = 0
+    let compare_limit = 2 * (t.a_end - from.x) + 64 * budget
+    loop {
+        row += 1
+        steps += row + 1
+        if steps > budget || compared > compare_limit { return .TooFar }
+        let before = row * (row - 1) / 2
+        let best: u64 = 0
+        let best_at: u64 = 0
+        let ended = false
+        for i in 0..=row {
+            let r = Reach { x: 0, y: 0, rank: 0 }
+            if comes_from_delete(trail.rows, before, row, i, t.a_end, t.b_end) {
+                let p = trail.rows[before + i - 1]
+                r = Reach { x: next_line(a, p.x, t.a_end), y: p.y, rank: p.rank + 1 }
+            } else if i < row && trail.rows[before + i].rank > 0 && trail.rows[before + i].y < t.b_end {
+                let p = trail.rows[before + i]
+                r = Reach { x: p.x, y: next_line(b, p.y, t.b_end), rank: p.rank }
+            }
+            if r.rank > 0 {
+                let m = match_lines(a, r.x, t.a_end, b, r.y, t.b_end)
+                r.x += m.bytes
+                r.y += m.bytes
+                r.rank += m.lines
+                compared += m.bytes
+                if r.x == t.a_end && r.y == t.b_end {
+                    trail.rows.push(r)
+                    best_at = i
+                    ended = true
+                    break
+                }
+                if anchors && m.lines >= ANCHOR_LINES && m.bytes > best && !repeats(a, r.x - m.bytes, r.x) {
+                    best = m.bytes
+                    best_at = i
+                }
+            }
+            trail.rows.push(r)
+        }
+        if ended || best > 0 {
+            record(t, trail.rows, mut script, mut from, row, best_at)
+            return if ended { Found.End } else { Found.Anchor }
+        }
+    }
+}
+
+/// Walks back from `(row, i)`, then writes the edits it crossed in order.
+priv fn record(t: Texts, rows: [Reach], mut script: Script, mut from: Place, row: u64, i: u64) {
+    let deleted: Vec<bool> = Vec.with_capacity(row)
+    let d = row
+    let at = i
+    while d > 0 {
+        let before = d * (d - 1) / 2
+        let del = comes_from_delete(rows, before, d, at, t.a_end, t.b_end)
+        deleted.push(del)
+        if del { at -= 1 }
+        d -= 1
+    }
+    let dels: u64 = 0
+    for d in 0..row {
+        let p = rows[d * (d + 1) / 2 + dels]
+        let passed = p.rank - 1
+        let same = from.unchanged + passed - dels
+        if deleted[row - 1 - d] {
+            let bytes = next_line(t.a, p.x, t.a_end) - p.x
+            add_run(mut script.old, Run { unchanged: same, line: from.line_x + passed, count: 1, at: p.x, bytes })
+            dels += 1
+        } else {
+            let bytes = next_line(t.b, p.y, t.b_end) - p.y
+            let line = from.line_y + passed + d - 2 * dels
+            add_run(mut script.new, Run { unchanged: same, line, count: 1, at: p.y, bytes })
+        }
+    }
+    let end = rows[row * (row + 1) / 2 + i]
+    let passed = end.rank - 1
+    from.x = end.x
+    from.y = end.y
+    from.line_x += passed
+    from.line_y += passed + row - 2 * i
+    from.unchanged += passed - i
+}

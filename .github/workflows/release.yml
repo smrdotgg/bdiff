@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check that the tag matches the version
-        run: grep -qF "\"bdiff ${GITHUB_REF_NAME#v}\"" src/cli.blood
+        run: grep -qF "nbdiff ${GITHUB_REF_NAME#v}\"" src/cli.blood && grep -qF "version: \"${GITHUB_REF_NAME#v}\"" package.blood
       - uses: ./.github/actions/blood
       - uses: ./.github/actions/gnu
       - run: tools/release.sh "$TARGET" dist

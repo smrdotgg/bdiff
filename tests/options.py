@@ -164,6 +164,10 @@ def fixed_cases(root):
     put("g/bin", b"\0x"); put("h/bin", b"\0y"); put("g/open", "a"); put("h/open", "a")
     for name, to in {"x/l": "b", "y/l": "c", "x/m": "b", "y/m": "b", "x/n": "b", "x/xlink": "b", "dang": "nowhere", "dang2": "nowhere", "dang3": "elsewhere", "l1": "a", "l2": "b"}.items():
         os.symlink(to, root / name)
+    # The same device or pipe in both directories, and another one.
+    (root / "m").mkdir(); (root / "n").mkdir(); os.mkfifo(root / "fifo")
+    for d in "m", "n":
+        for name, to in {"null": "/dev/null", "pipe": "../fifo", "other.o": "/dev/null" if d == "m" else "/dev/zero"}.items(): os.symlink(to, root / d / name)
     put("i/plain", "1\n"); (root / "j").mkdir(); os.symlink("plain", root / "i/link")
 
     pair = ["a", "b"]
@@ -199,7 +203,7 @@ def fixed_cases(root):
               "-r -S c", "-S m", "-r --no-dereference", "-rN --no-dereference", "-rs --no-dereference", "--no-dereference", "--ignore-file-name-case -r", "-r -x S --ignore-file-name-case", "-r --ignore-file-name-case -x S",
               "-r --ignore-file-name-case --no-ignore-file-name-case", "-rq -x [!b]", "-rq -x [^b]", "-rq -x s/b.o", "-rq -x \\b", "-rq -x s/", "-rq -x ?", "-rq -x [a-m]*", "-rq -x [", "-rq -x [[:lower:]]", "-rq -x *n*", "-rq -x .*", "-rq -x b\\",
               "---no-directory", "-r --ignore-file-name-case -S M", "-rb", "-rqb", "-r --label Q", "-rs -x *", "-ri", "-rB", "-rp", "-ry --suppress-common-lines", "-rys", "-ry --sdiff-merge-assist", "-rqs --sdiff-merge-assist", "-rN --no-dereference --sdiff-merge-assist", "-y", "-l", "---no-directory -r"):
-        for dirs in (("x", "y"), ("y", "x"), ("u", "v"), ("v", "u"), ("g", "h"), ("x", "x"), ("i", "j"), ("j", "i"), ("x", "nope"), ("nope", "x"), ("a", "x"), ("x", "a"), ("x/b", "y"), ("u/A", "v"), ("v", "u/A"), ("k1", "k2"), ("k1", "k1"), ("k1", "k3"), ("nope", "k1")):
+        for dirs in (("x", "y"), ("y", "x"), ("u", "v"), ("v", "u"), ("g", "h"), ("x", "x"), ("i", "j"), ("j", "i"), ("m", "n"), ("x", "nope"), ("nope", "x"), ("a", "x"), ("x", "a"), ("x/b", "y"), ("u/A", "v"), ("v", "u/A"), ("k1", "k2"), ("k1", "k1"), ("k1", "k3"), ("nope", "k1")):
             yield o.split() + list(dirs), b"b\n", ENV
     for args, text in ((["-u", "-", "a"], b"a\n"), (["-y", "a", "-"], b"a\nq\n"), (["-c", "--label=in", "-", "a"], b"a\n"), (["-e", "-", "a"], b"a"), (["-b", "-", "noend2"], b"a \nb"), (["-", "x"], b"")): yield args, text, ENV
     for args in (["--from-file=-", "a", "c"], ["--from-file=-", "nope", "c", "a"], ["--from-file=-", "nope", "c", "-", "c"], ["--to-file=-", "a", "-", "c", "c"], ["--from-file=-", "x", "c"], ["-", "-"], ["-s", "-", "-"], ["-q", "-", "a"],

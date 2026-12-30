@@ -425,6 +425,11 @@ priv fn pair_up(o: Options, dir_a: Side, dir_b: Side, name: [u8], move a: Side, 
         let (seen_a, seen_b) = (look_up(o, mut a, mut out), look_up(o, mut b, mut out))
         if !seen_a || !seen_b { return .Err(TROUBLE) }
     }
+    // One device or pipe under both names, such as links to `/dev/null`, equals itself.
+    if same_file(a, b) && (!(o.format is .Columns) || o.skip_common) {
+        if o.report_same { push_verdict(mut out, o, "Files ", a, b, " are identical\n") }
+        return .Err(SAME)
+    }
     push_kinds(mut out, o, a, b)
     .Err(DIFFERENT)
 }
